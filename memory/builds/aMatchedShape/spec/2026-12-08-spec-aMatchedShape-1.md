@@ -1,6 +1,6 @@
 # EXTR-aMatchedShape-1 — previous-period rows must be keyed the same way on both sides
 
-**Status:** INPROGRESS · rev-2 · 2026-12-08 · node a · Tier-2 · base e23e8eb6 · streams extraction · review 2026-12-08-review-aMatchedShape-1
+**Status:** CLOSED · rev-2 · 2026-12-08 · node a · Tier-2 · base e23e8eb6 · streams extraction · review 2026-12-08-review-aMatchedShape-1 · landed 6b92ab6
 
 ## 1. Goal
 
