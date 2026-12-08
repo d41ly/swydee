@@ -1344,6 +1344,126 @@ $ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevS $ppPrevTot)
 Assert ($ppR.status -eq 'ok' -and $ppR.rowsCompared -eq 2 -and $ppR.rowsAdded -eq 1) "AK6 same label, different ids => distinct keys, not ambiguous"
 Assert ((Get-PrevPassCellKey (PpCell 'X' '5') $true) -ne (Get-PrevPassCellKey 'id:conversion_action_id=5' $true)) "AK7 an id key can never equal a label key"
 
+Write-Host "== EXTR-aMatchedShape-1: two-dimension tables keyed alike on both sides =="
+# Location / Campaign name, two metrics. Cells carry distinct id and name properties per position.
+function P2L($name,$lid){ if($null -eq $lid){ return [pscustomobject]@{ location_name=$name } }; return [pscustomobject]@{ location_id=$lid; location_name=$name } }
+function P2C($name,$cid){ if($null -eq $cid){ return [pscustomobject]@{ campaign_name=$name } }; return [pscustomobject]@{ campaign_id=$cid; campaign_name=$name } }
+function P2Row($l,$c,$cur,$cmp){ return @{ c=@($l,$c); cur=@($cur); cmp=$cmp } }
+$p2Dims = @([pscustomobject]@{ name='Location'; id='google-adwords:location' }, [pscustomobject]@{ name='Campaign name'; id='google-adwords:campaign_name' })
+function P2Obj($rows,$total,$p2d){
+  if($null -eq $p2d){ $p2d=$script:p2Dims }
+  $edges=@()
+  foreach($r in @($rows)){
+    $cmpCells=$null; if($null -ne $r.cmp){ $cmpCells=(@($r.c) + @($r.cmp)) }
+    $edges += (Node (@($r.c) + @($r.cur)) $cmpCells $null)
+  }
+  if($total){
+    $tc=$null; if($null -ne $total.cmp){ $tc=(@('Total','') + @($total.cmp)) }
+    $edges += (Node (@('Total','') + @($total.cur)) $tc @{ t=$true; s=$false })
+  }
+  $metConn = FieldsConn @($script:ppMetIds | ForEach-Object { [pscustomobject]@{ id=$_; name=(($_ -split ':')[-1]) } })
+  W ([pscustomobject]@{ visual=@{id='TABLE'}; displayOptions=[pscustomobject]@{title='Location by campaign'}; source=$script:ppSrc; manualKpiOptions=$null
+       comparisonFormat='ABSOLUTE'; content=$null; target=$null; dims=(FieldsConn @($p2d))
+       metrics=$metConn; data=[pscustomobject]@{ edges=$edges; pageInfo=[pscustomobject]@{ hasNextPage=$false; endCursor=$null } }; dateRange=$script:ppParent })
+}
+$p2Grp = [pscustomobject]@{ campaigns=@('auto loans','visa traditional') }   # DimName -> '(group)'
+# THE INCIDENT (QCU November 2026): no comparison column on the current table; October's campaign
+# cell is a grouped cell; the previous rows sum to their total, so every older check passed.
+$p2Cur = @((P2Row (P2L 'Massachusetts' '1') (P2C 'Visa' '10') @(10,0.1) $null), (P2Row (P2L 'Norfolk' '2') (P2C 'Visa' '10') @(5,0.05) $null))
+$p2CurTot = @{ cur=@(15,0.08); cmp=$null }
+$p2PrevTot = @{ cur=@(30,0.3); cmp=$null }
+foreach($p2Blank in @(@('grouped',$p2Grp), @('null',$null), @('empty',''), @('whitespace','  '), @('placeholder id',[pscustomobject]@{ campaign_id=0; campaign_name=$null }))){
+  $p2Prev = @((P2Row (P2L 'Massachusetts' '1') $p2Blank[1] @(20,0.2) $null), (P2Row (P2L 'Norfolk' '2') $p2Blank[1] @(10,0.1) $null))
+  $ppW = PpNorm (P2Obj $p2Cur $p2CurTot); $ppN0 = @($ppW.rows).Count
+  $ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2Prev $p2PrevTot)
+  Assert ($ppR.status -eq 'incomplete' -and $ppR.reason -eq 'key-shape-mismatch' -and $ppR.rowsAdded -eq 0 -and @($ppW.rows).Count -eq $ppN0) "MS1 previous campaign cell '$($p2Blank[0])' on every row => key-shape-mismatch, nothing added ($($ppR.status)/$($ppR.reason), added $($ppR.rowsAdded))"
+}
+$ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+Assert (@($ppPass.widgetsNotChecked) -contains 'wpp:key-shape-mismatch') "MS2 the mis-keyed table lands in widgetsNotChecked"
+# the reverse direction: the CURRENT side names nothing at a position the previous side names
+$p2CurG = @((P2Row (P2L 'Massachusetts' '1') $p2Grp @(10,0.1) $null), (P2Row (P2L 'Norfolk' '2') $p2Grp @(5,0.05) $null))
+$p2PrevN = @((P2Row (P2L 'Massachusetts' '1') (P2C 'Visa' '10') @(20,0.2) $null), (P2Row (P2L 'Norfolk' '2') (P2C 'Visa' '10') @(10,0.1) $null))
+$ppW = PpNorm (P2Obj $p2CurG $p2CurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevN $p2PrevTot)
+Assert ($ppR.reason -eq 'key-shape-mismatch' -and $ppR.rowsAdded -eq 0) "MS3 current side blank, previous side named => key-shape-mismatch ($($ppR.reason))"
+# a mixed previous pull (one grouped row among named ones): the grouped row cannot be called previous-only
+$p2PrevMix = @((P2Row (P2L 'Massachusetts' '1') (P2C 'Visa' '10') @(10,0.1) $null), (P2Row (P2L 'Norfolk' '2') $p2Grp @(20,0.2) $null))
+$ppW = PpNorm (P2Obj $p2Cur $p2CurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevMix $p2PrevTot)
+Assert ($ppR.reason -eq 'key-shape-mismatch' -and $ppR.rowsAdded -eq 0) "MS4 an unmatched previous row that names nothing at a position is never added ($($ppR.reason))"
+# a position blank on EVERY row of both sides (QCU 'Campaign / Bidding strategy status': the status is
+# empty in both months) is no mis-key: the ended campaign is still added
+$p2CurBs = @((P2Row (P2C 'Visa' '10') '' @(10,0.1) @(20,0.2)))
+$p2PrevBs = @((P2Row (P2C 'Visa' '10') '' @(20,0.2) $null), (P2Row (P2C 'Auto' '11') '' @(100,0.5) $null))
+$p2DimsBs = @([pscustomobject]@{ name='Campaign'; id='google-adwords:campaign' }, [pscustomobject]@{ name='Bidding strategy status'; id='google-adwords:bidding_strategy_status' })
+$ppW = PpNorm (P2Obj $p2CurBs @{ cur=@(10,0.1); cmp=@(120,0.3) } $p2DimsBs)
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevBs @{ cur=@(120,0.3); cmp=$null } $p2DimsBs)
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsAdded -eq 1 -and $ppR.rowsCompared -eq 1) "MS20 a dimension blank on every row of both sides does not block a real ended row ($($ppR.status)/$($ppR.reason))"
+# genuine ended rows in a two-dimension table are still found - with a comparison column ...
+$p2CurC = @((P2Row (P2L 'Massachusetts' '1') (P2C 'Visa' '10') @(10,0.1) @(20,0.2)))
+$p2PrevE = @((P2Row (P2L 'Massachusetts' '1') (P2C 'Visa' '10') @(20,0.2) $null), (P2Row (P2L 'Massachusetts' '1') (P2C 'Auto' '11') @(100,0.5) $null))
+$ppW = PpNorm (P2Obj $p2CurC @{ cur=@(10,0.1); cmp=@(120,0.3) })
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevE @{ cur=@(120,0.3); cmp=$null })
+$ppAdded = @($ppW.rows | Where-Object { $_.previousOnly })
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsAdded -eq 1 -and $ppR.rowsCompared -eq 1 -and @($ppAdded[0].dimensions.Values)[1] -eq 'Auto') "MS5 a campaign that ended is still added in a two-dimension table ($($ppR.status)/$($ppR.reason), added $($ppR.rowsAdded))"
+# ... and without one, when other rows matched
+$ppW = PpNorm (P2Obj @((P2Row (P2L 'Massachusetts' '1') (P2C 'Visa' '10') @(10,0.1) $null)) @{ cur=@(10,0.1); cmp=$null })
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevE @{ cur=@(120,0.3); cmp=$null })
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsAdded -eq 1 -and $ppR.rowsCompared -eq 1) "MS6 no comparison column but rows matched => the ended row is added ($($ppR.status)/$($ppR.reason))"
+# no comparison column and no row matched: not checked, never guessed
+$p2PrevNone = @((P2Row (P2L 'Norfolk' '2') (P2C 'Auto' '11') @(100,0.5) $null))
+$ppW = PpNorm (P2Obj @((P2Row (P2L 'Massachusetts' '1') (P2C 'Visa' '10') @(10,0.1) $null)) @{ cur=@(10,0.1); cmp=$null })
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevNone @{ cur=@(100,0.5); cmp=$null })
+Assert ($ppR.status -eq 'incomplete' -and $ppR.reason -eq 'no-shared-rows' -and $ppR.rowsAdded -eq 0) "MS7 no comparison column and no shared row => no-shared-rows ($($ppR.status)/$($ppR.reason))"
+# a current row WITH a previous value that the previous pull does not contain: the keys disagree
+$p2CurL = @((P2Row (P2L 'Massachusetts' $null) (P2C 'Visa' $null) @(10,0.1) @(20,0.2)))
+$p2PrevRen = @((P2Row (P2L 'Massachusetts' $null) (P2C 'Visa (renamed)' $null) @(20,0.2) $null), (P2Row (P2L 'Massachusetts' $null) (P2C 'Auto' $null) @(100,0.5) $null))
+$ppW = PpNorm (P2Obj $p2CurL @{ cur=@(10,0.1); cmp=@(120,0.3) })
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevRen @{ cur=@(120,0.3); cmp=$null })
+Assert ($ppR.reason -eq 'key-shape-mismatch' -and $ppR.rowsAdded -eq 0) "MS8 a current row's previous value missing from the previous pull => key-shape-mismatch ($($ppR.reason))"
+# the previous pull must break down by the same dimensions, in the same order
+$ppW = PpNorm (P2Obj $p2CurC @{ cur=@(10,0.1); cmp=@(120,0.3) })
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevE @{ cur=@(120,0.3); cmp=$null } @($p2Dims[1], $p2Dims[0]))
+Assert ($ppR.reason -eq 'dimension-mismatch' -and $ppR.rowsAdded -eq 0) "MS9 swapped dimension order => dimension-mismatch ($($ppR.reason))"
+$ppR = Merge-PreviousPeriodRows (PpNorm (P2Obj $p2CurC @{ cur=@(10,0.1); cmp=@(120,0.3) })) (P2Obj $p2PrevE @{ cur=@(120,0.3); cmp=$null } @($p2Dims[0], [pscustomobject]@{ name='Campaign name'; id='google-adwords:campaign_id' }))
+Assert ($ppR.reason -eq 'dimension-mismatch') "MS10 same names, different dimension id => dimension-mismatch ($($ppR.reason))"
+# one cell short: the metrics would shift left
+$p2Short = @(@{ c=@((P2L 'Massachusetts' '1')); cur=@(20,0.2); cmp=$null }, @{ c=@((P2L 'Norfolk' '2')); cur=@(100,0.5); cmp=$null })
+$ppR = Merge-PreviousPeriodRows (PpNorm (P2Obj $p2CurC @{ cur=@(10,0.1); cmp=@(120,0.3) })) (P2Obj $p2Short @{ cur=@(120,0.3); cmp=$null })
+Assert ($ppR.reason -eq 'cell-count-mismatch' -and $ppR.rowsAdded -eq 0) "MS11 a previous row one cell short => cell-count-mismatch ($($ppR.reason))"
+# ids at position 0 on both sides, at position 1 only on the current side: id at 0, label at 1
+$p2PrevMixId = @((P2Row (P2L 'MA (renamed)' '1') (P2C 'Visa' $null) @(20,0.2) $null), (P2Row (P2L 'MA (renamed)' '1') (P2C 'Auto' $null) @(100,0.5) $null))
+$ppW = PpNorm (P2Obj $p2CurC @{ cur=@(10,0.1); cmp=@(120,0.3) })
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevMixId @{ cur=@(120,0.3); cmp=$null })
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsCompared -eq 1 -and $ppR.rowsAdded -eq 1) "MS12 id basis per position: matched by id at 0 and label at 1, one ended row added ($($ppR.status)/$($ppR.reason))"
+$p2Basis = Get-PrevPassIdBasis @(,@((P2L 'A' '1'), (P2C 'V' '10'))) @(,@((P2L 'A' '1'), (P2C 'V' $null))) 2 $true
+Assert (@($p2Basis).Count -eq 2 -and $p2Basis[0] -eq $true -and $p2Basis[1] -eq $false) "MS13 Get-PrevPassIdBasis returns one bool per position (got $(@($p2Basis) -join ','))"
+# the same entity with a different set of id properties matches by label rather than never
+$p2PrevXid = @((P2Row (P2L 'Massachusetts' '1') ([pscustomobject]@{ campaign_id='10'; customer_id='5'; campaign_name='Visa' }) @(20,0.2) $null), (P2Row (P2L 'Massachusetts' '1') ([pscustomobject]@{ campaign_id='11'; customer_id='5'; campaign_name='Auto' }) @(100,0.5) $null))
+$ppR = Merge-PreviousPeriodRows (PpNorm (P2Obj $p2CurC @{ cur=@(10,0.1); cmp=@(120,0.3) })) (P2Obj $p2PrevXid @{ cur=@(120,0.3); cmp=$null })
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsCompared -eq 1 -and $ppR.rowsAdded -eq 1) "MS14 different id-property sets fall back to labels and still match ($($ppR.status)/$($ppR.reason))"
+# a literal '(not set)' is a name, not a blank: the table is checked as usual
+$p2CurNs = @((P2Row (P2L 'Massachusetts' '1') '(not set)' @(10,0.1) @(20,0.2)))
+$p2PrevNs = @((P2Row (P2L 'Massachusetts' '1') '(not set)' @(20,0.2) $null), (P2Row (P2L 'Norfolk' '2') '(not set)' @(100,0.5) $null))
+$ppR = Merge-PreviousPeriodRows (PpNorm (P2Obj $p2CurNs @{ cur=@(10,0.1); cmp=@(120,0.3) })) (P2Obj $p2PrevNs @{ cur=@(120,0.3); cmp=$null })
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsAdded -eq 1) "MS15 '(not set)' across a position is not refused ($($ppR.status)/$($ppR.reason))"
+# ACCEPTED false refusal, pinned: every previous row blank at a position the current side names
+# (e.g. Campaign / Ad group where October was all Performance Max) is not checked, though real.
+$p2PrevPm = @((P2Row (P2L 'Massachusetts' '1') $null @(120,0.3) $null))
+$ppR = Merge-PreviousPeriodRows (PpNorm (P2Obj $p2CurC @{ cur=@(10,0.1); cmp=@(120,0.3) })) (P2Obj $p2PrevPm @{ cur=@(120,0.3); cmp=$null })
+Assert ($ppR.reason -eq 'key-shape-mismatch' -and $ppR.rowsAdded -eq 0) "MS16 accepted false refusal pinned: an all-blank previous position is not checked"
+# an empty current table (every row ended): the shape guards do not apply, the rows are added
+$ppW = PpNorm (P2Obj @() @{ cur=@(0,0); cmp=@(30,0.3) }) (PpOutcome 'empty-resolved' $null)
+$ppR = Merge-PreviousPeriodRows $ppW (P2Obj $p2PrevN $p2PrevTot)
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsAdded -eq 2) "MS17 an empty current table still takes every ended row ($($ppR.status)/$($ppR.reason), added $($ppR.rowsAdded))"
+# the per-position basis accepts a scalar (broadcast) or one entry per position, nothing else
+$p2Cells = @((P2L 'A' '1'), (P2C 'V' '10'))
+Assert ((Get-PrevPassRowKey $p2Cells 2 $true) -eq (Get-PrevPassRowKey $p2Cells 2 @($true,$true))) "MS18 a scalar id basis is broadcast to every position"
+Assert ((Get-PrevPassRowKey $p2Cells 2 @($true,$false)) -ne (Get-PrevPassRowKey $p2Cells 2 $true)) "MS18 a per-position basis keys position 1 by label"
+$p2Threw=$false; try { [void](Get-PrevPassRowKey $p2Cells 2 @($true,$true,$true)) } catch { $p2Threw=$true }
+Assert $p2Threw "MS18 an id basis of the wrong length throws"
+Assert ((Test-PrevPassBlankCell $p2Grp) -and (Test-PrevPassBlankCell '(group)') -and (Test-PrevPassBlankCell $null) -and -not (Test-PrevPassBlankCell '(not set)') -and -not (Test-PrevPassBlankCell (P2C 'Visa' '10'))) "MS19 blank = no label, whitespace or '(group)', judged alike raw and normalized"
+
 Write-Host "== EXTR-aPrevPass-1: own date range and time dimensions are skipped =="
 $ppOwn = [pscustomobject]@{ primary=[pscustomobject]@{ type='STATIC'; start='2026-01-01'; end='2026-11-30' } }
 $ppW = PpNorm (PpObj $ppCurRows $ppCurTot $null $null $ppOwn)

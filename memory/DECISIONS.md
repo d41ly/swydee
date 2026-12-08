@@ -12,6 +12,7 @@ a note; never rewrite a row. Detail lives under `builds/<slug>/`.
 - EXTR-aUniformLattice-1 - the previous-period column came from the dashboard's saved compare selector, unrecorded and volatile; the extractor now computes, passes and records the window -> [proven periods](builds/aUniformLattice/spec/2026-08-05-spec-EXTR-aUniformLattice-1.md)
 - EXTR-aPrevPass-1 - a row present only in the previous period was invisible (Rentex lost 517 of 615.59 October conversions); the extractor now pulls the previous window itself and merges such rows into complete tables -> [spec](builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-1.md)
 - EXTR-aPrevPass-2 - a one-calendar-month report compares against the whole previous calendar month (proven, else same-length fallback); -Period YYYY-MM pins the month whatever the dashboard saved -> [spec](builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-1.md)
+- EXTR-aMatchedShape-1 - the previous pass called rows previous-only when the two pulls keyed them differently (QCU: a grouped October campaign cell); mis-keyed tables are now not checked, never guessed -> [spec](builds/aMatchedShape/spec/2026-12-08-spec-aMatchedShape-1.md)
 
 ## analysis
 
