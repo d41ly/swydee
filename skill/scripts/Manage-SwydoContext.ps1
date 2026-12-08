@@ -33,6 +33,15 @@
                  an entry's sourceFiles). Exit 0 = PASS; 3 = BLOCKED (the output says why and what to
                  read, oldest first); 1 / 2 = unreadable trail / bad arguments. ANY non-zero exit blocks
                  the report. Read-only.
+    -Sync        RECORD DELIVERED REPORTS (run before -Gate): for each period with delivered files not yet
+                 on record and swydee's own 'report' entry, compares every copy's text (PDF via pdftotext.exe,
+                 Markdown, HTML, .docx) with the archived run the entry names (archiveRun). When the
+                 recommendation sections are in every copy as one block, word for word and in order, with
+                 nothing after them on their page, it records the 'final-sent' entry itself: swydee's entry,
+                 the copies in sourceFiles, archiveRun, and the analyst's other cuts and additions as a
+                 correction. Anything else is listed for a read. Exit 0 = nothing left to read; 3 = something
+                 needs a read (or no reports folder is known); 2 = bad arguments; 1 = unreadable trail or an
+                 output that would carry a share link (nothing written).
     Entries: recommendations carry ids R1, R2 ...; data issues may carry ids D1, D2 ...; followUps
     refer to either (period + '#R2' / '#D1') and the NEWEST period's follow-up decides (done /
     superseded close it, anything else keeps it open); sourceFiles lists the delivered file names an
@@ -45,6 +54,7 @@
   Manage-SwydoContext.ps1 -Show -Client "Rentex"
   Manage-SwydoContext.ps1 -ExportNotes -Client "Rentex" -OutFile <out>\context-notes.txt
   Manage-SwydoContext.ps1 -Add -Client "Rentex" -EntryFile <out>\trail-entry.json
+  Manage-SwydoContext.ps1 -Sync -Client "Rentex"
   Manage-SwydoContext.ps1 -Gate -Client "Rentex" -ReportsDir C:\projects\rentex\reports
 #>
 param(
@@ -53,6 +63,8 @@ param(
   [switch]$Add,
   [switch]$List,
   [switch]$Gate,                  # backfill gate: does the trail cover the delivered reports that exist?
+  [switch]$Sync,                  # record delivered reports that match swydee's archived report (writes)
+  [string]$PdfToText = "",        # -Sync: path to pdftotext.exe when it is not on PATH or in Git for Windows
   [string]$Client = "",
   [string]$ClientId = "",
   [string]$EntryFile = "",
@@ -68,7 +80,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # Dot-sourcing a script binds ITS param block into this scope (it shares -Client, -List, -ArchiveRoot,
 # -DefineOnly ...), so snapshot our own parameters first and put them back afterwards.
-$__mine=@{}; foreach($n in @('Show','ExportNotes','Add','List','Gate','Client','ClientId','EntryFile','OutFile','Last','ReportsDir','Window','NoReportsDir','ReplaceNote','ArchiveRoot','DefineOnly')){ $__mine[$n]=(Get-Variable -Name $n -ValueOnly) }
+$__mine=@{}; foreach($n in @('Show','ExportNotes','Add','List','Gate','Sync','PdfToText','Client','ClientId','EntryFile','OutFile','Last','ReportsDir','Window','NoReportsDir','ReplaceNote','ArchiveRoot','DefineOnly')){ $__mine[$n]=(Get-Variable -Name $n -ValueOnly) }
 . "$PSScriptRoot\Manage-SwydoArchive.ps1" -DefineOnly   # Resolve-ClientSlug, Read-ClientRegistry, Assert-NoCredential, Test-HasCredProps
 foreach($n in @($__mine.Keys)){ Set-Variable -Name $n -Value $__mine[$n] }
 $ErrorActionPreference = 'Stop'
@@ -110,6 +122,8 @@ function Test-TrailEntry($e){
   # sourceFiles: the delivered files this entry was written from (file names, no folders). The gate
   # treats a file named here as accounted for, including one it cannot date by itself.
   $i=0; foreach($x in @($e.sourceFiles | Where-Object { $null -ne $_ })){ $i++; if([string]::IsNullOrWhiteSpace([string]$x) -or ([string]$x).Length -gt 260 -or ([string]$x) -match '[\\/]'){ $bad += "sourceFiles[$i] must be a file name without folders" } }
+  # archiveRun: the archive folder of the swydee run a report entry was written from (-Sync compares with it).
+  if($e.archiveRun -and [string]$e.archiveRun -notmatch '^[0-9]{4}(-[0-9]{2}){5}$'){ $bad += 'archiveRun must be an archive folder name (YYYY-MM-DD-HH-MM-SS)' }
   return $bad
 }
 # Chronological key for a period: a quarter sorts at its last month, just after that month's own
@@ -316,11 +330,279 @@ function Get-GateVerdict($entries,$delivered,$archived,$winN){
   return [ordered]@{ rows=$rows; blocking=$blocking; pass=($blocking.Count -eq 0) }
 }
 
+# ---------------- -Sync: record delivered reports by comparing them with swydee's own (ORCH-aPrevPass-3) ----------------
+# A delivered report is usually swydee's published text, sometimes trimmed or edited by the analyst
+# before sending. When the sent file matches an archived swydee report for its period, its
+# 'final-sent' entry is the period's 'report' entry plus the edits, so nobody has to re-type it.
+# PROTECTED sections carry what the trail records as recommendations and follow-ups. They are compared
+# as ONE block, in order and word for word (after formatting is folded), and nothing may follow the
+# block on its page: a changed status word, an inserted "do not", a moved, dropped or appended
+# recommendation all break it, and the file is left for a read.
+$script:ProtectedRx = '(?i)^(?:our\s+|my\s+)?(since\s+(the\s+)?last\s+report|recommendations?|what\s+we\s+will\s+watch|next\s+steps)\b'
+$script:MinMatch    = 0.5      # below this share of swydee's sentences found, it is another report
+$script:MinUnit     = 12       # shorter fragments ("Cost:") match anywhere and prove nothing
+$script:PdfTimeoutMs = 60000
+$script:DocxMaxBytes = 50MB
+$script:ExtRank = @{ '.pdf'=0; '.docx'=1; '.html'=2; '.htm'=2; '.md'=3; '.doc'=4 }   # the copy as sent first
+# Text as compared: Unicode-folded, dashes / quotes / spaces unified, Markdown emphasis removed (so
+# '**Done**: x' reads 'done: x' on both sides), bullets dropped, a word broken at a hyphen across lines
+# re-joined, whitespace collapsed, lower case.
+function ConvertTo-NormText([string]$s){
+  if([string]::IsNullOrEmpty($s)){ return '' }
+  $t=$s.Normalize([Text.NormalizationForm]::FormKC)
+  $t=$t -replace '[‐-―−�]','-' -replace '[‘’‚‛′]',"'" -replace '[“”„‟″]','"' -replace '[  -​ ⁠﻿]',' '
+  $t=$t -replace '(?s)<!--.*?-->',' '
+  $t=$t -replace '\[([^\]]*)\]\([^)]*\)','$1'
+  $t=$t -replace '[*_`]',''
+  $t=$t -replace '[>•▪●◦·■‣]',' '
+  $t=$t -replace '(?<=[A-Za-z])-\s+(?=[a-z])','-'
+  $t=$t -replace '\s+',' '
+  return $t.Trim().ToLowerInvariant()
+}
+# A share link in any disguise: the shared pattern misses one split by a line break, a tag or an
+# invisible character, so this check removes all of those (and everything after the host up to the
+# path) before looking. Used on delivered text, which -Sync does not control.
+function Test-LooseCredential([string]$s){
+  if([string]::IsNullOrEmpty($s)){ return $false }
+  if($s -match $script:CredRx){ return $true }
+  $t=($s -replace '<[^>]*>','' -replace '&lt;[^&]*&gt;','' -replace '[\s ​-‍⁠﻿]','').ToLowerInvariant()
+  return ($t -match 'swy\.?do[^a-z0-9]{0,24}(shares|share|g)[\\/]' -or $t -match '[\\/]g[\\/][a-z0-9_-]{6,}[\\/]reports')
+}
+function Get-HeadingTitle([string]$t){ return ((($t -replace '\s*<!--.*?-->\s*',' ') -replace '[*_`]','') -replace '^\s*[0-9]+[.)]?\s+','').Trim() }
+# swydee's report as items: one per body line (bullet, numbered line or paragraph) and one per heading,
+# each with its section and whether it is protected. The first H1 (the title) is skipped: a dashboard
+# prints its own. A protected heading at any level protects everything until the next heading at its
+# level or above.
+function Split-ReportItems([string]$md){
+  $items=New-Object System.Collections.Generic.List[object]
+  $sec='summary'; $prot=$false; $protLvl=0; $sawTitle=$false
+  foreach($raw in ($md -split "`r?`n")){
+    $line=$raw.Trim(); if(-not $line){ continue }
+    $hm=[regex]::Match($line,'^(\x23{1,6})\s*(.+)$')
+    if($hm.Success){
+      $lvl=$hm.Groups[1].Value.Length; $title=Get-HeadingTitle $hm.Groups[2].Value
+      if($lvl -eq 1 -and -not $sawTitle){ $sawTitle=$true; continue }
+      $isProt=($title -match $script:ProtectedRx)
+      if($isProt -and -not ($prot -and $lvl -gt $protLvl)){ $prot=$true; $protLvl=$lvl }
+      elseif($prot -and $lvl -le $protLvl){ $prot=$false; $protLvl=0 }
+      if($lvl -le 2 -or $isProt -or -not $prot){ $sec=$title }
+      $items.Add([ordered]@{ section=$sec; protected=$prot; heading=$true; text=$title; norm=(ConvertTo-NormText $title); units=@() }); continue
+    }
+    if($line -match '^<!--.*-->$'){ continue }
+    $body=(($line -replace '^(?:[-+*]|[0-9]+[.)])\s+','') -replace '\s*<!--.*?-->',' ').Trim()
+    $n=ConvertTo-NormText $body
+    if($n.Length -lt 3){ continue }
+    $units=@([regex]::Split($n,'(?<=[.;:!?])\s+') | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -ge $script:MinUnit })
+    if($units.Count -eq 0){ $units=@($n) }
+    $items.Add([ordered]@{ section=$sec; protected=$prot; heading=$false; text=(($body -replace '[*_`]','') -replace '\s+',' '); norm=$n; units=$units })
+  }
+  return ,$items
+}
+# The protected block as one normalised string, in report order (headings included).
+function Get-ProtectedText($items){ return ((@($items | Where-Object { $_.protected } | ForEach-Object { [string]$_.norm }) -join ' ').Trim()) }
+# The delivered text as pages of normalised text. Lines repeated anywhere in the document (a PDF's
+# page header and footer, widget labels) and bare page numbers are dropped, and a leading heading mark,
+# bullet or list number is removed from each line, so swydee's Markdown and the printed copy compare.
+function Get-DeliveredPages([string]$text){
+  $pagesRaw=@($text -split "\f")
+  $cnt=@{}
+  foreach($pg in $pagesRaw){ foreach($ln in ($pg -split "`r?`n")){ $k=ConvertTo-NormText $ln; if($k){ if($cnt.ContainsKey($k)){ $cnt[$k]++ } else { $cnt[$k]=1 } } } }
+  $pages=@()
+  foreach($pg in $pagesRaw){
+    $keep=New-Object System.Collections.Generic.List[string]
+    foreach($ln in ($pg -split "`r?`n")){
+      $k=ConvertTo-NormText $ln; if(-not $k){ continue }
+      if($k.Length -le 120 -and $cnt[$k] -gt 1){ continue }
+      if($k -match '^(page\s*)?[0-9]+\s*(/|of)\s*[0-9]+$'){ continue }
+      $keep.Add((ConvertTo-NormText ($ln.Trim() -replace '^(?:\x23{1,6}\s+)?(?:[-+*]\s+|[0-9]+[.)]\s+)?','')))
+    }
+    # a word broken at a hyphen at the end of a line is re-joined across the line break
+    $pages += ((($keep -join ' ') -replace '(?<=[a-z])- (?=[a-z])','-') -replace '\s+',' ').Trim()
+  }
+  return ,$pages
+}
+# Compare swydee's report (Markdown as published) with the delivered text. Pure. Returns:
+#   units / kept      - swydee's sentences and how many were found
+#   removed / added   - outside the protected block: sentences cut (with section), passages added
+#   protectedOk / protectedWhy / protectedMissing - the protected block's verdict and its missing lines
+#   hasLink           - the delivered text carries a share link somewhere (added text is then never kept)
+function Compare-SentReport([string]$archMd,[string]$delivered){
+  $items=Split-ReportItems $archMd
+  $pages=Get-DeliveredPages $delivered
+  $dn=($pages -join ' ').Trim()
+  $exp=Get-ProtectedText $items
+  $protAt=-1; $okP=$false; $whyP=$null
+  if(-not $exp){ $whyP="swydee's report has no recommendations section to check the sent copy against" }
+  else {
+    $protAt=$dn.IndexOf($exp,[StringComparison]::Ordinal)
+    if($protAt -lt 0){ $whyP='its recommendations or follow-ups differ from swydee''s report (changed, moved, added or removed)' }
+    else {
+      # Nothing may follow the block on the page where it ends (a recommendation appended at the end).
+      $tail=$exp.Substring([Math]::Max(0,$exp.Length-60))
+      $endPage=$null; foreach($pg in $pages){ if($pg.Contains($tail)){ $endPage=$pg } }
+      if($null -eq $endPage){ $whyP='could not find where its recommendations end' }
+      else {
+        $rest=$endPage.Substring($endPage.LastIndexOf($tail,[StringComparison]::Ordinal)+$tail.Length)
+        if([regex]::Matches($rest,'[a-z]{3,}').Count -gt 2){ $whyP='text follows the recommendations' } else { $okP=$true }
+      }
+    }
+  }
+  $removed=@(); $protMiss=@(); $spans=New-Object System.Collections.Generic.List[object]; $nUnits=0; $nKept=0
+  foreach($it in $items){
+    if($it.heading){ continue }
+    $miss=@()
+    foreach($u in $it.units){
+      $nUnits++
+      $at=$dn.IndexOf([string]$u,[StringComparison]::Ordinal)
+      if($at -ge 0){ $nKept++; if(-not $it.protected){ $spans.Add(@($at,([string]$u).Length)) } } else { $miss += [string]$u }
+    }
+    if($miss.Count){
+      $txt=$(if($miss.Count -eq @($it.units).Count){ [string]$it.text } else { $miss -join ' ' })
+      if($it.protected){ $protMiss += [ordered]@{ section=[string]$it.section; text=$txt } }
+      else { $removed += [ordered]@{ section=[string]$it.section; protected=$false; text=$txt } }
+    }
+  }
+  # Added text: inside the stretch the matched unprotected sentences cover, before the protected
+  # block, whatever is not one of swydee's sentences or headings.
+  $added=@()
+  if($spans.Count){
+    $lo=[int]::MaxValue; $hi=0
+    foreach($sp in $spans){ if($sp[0] -lt $lo){ $lo=$sp[0] }; if(($sp[0]+$sp[1]) -gt $hi){ $hi=$sp[0]+$sp[1] } }
+    if($protAt -ge 0 -and $hi -gt $protAt){ $hi=$protAt }
+    if($lo -lt $hi){
+      $mask=New-Object bool[] ($dn.Length)
+      foreach($sp in $spans){ for($k=$sp[0]; $k -lt ($sp[0]+$sp[1]); $k++){ $mask[$k]=$true } }
+      foreach($it in $items){
+        if(-not $it.heading){ continue }
+        $hn=[string]$it.norm; if($hn.Length -lt 3){ continue }
+        $at=$dn.IndexOf($hn,$lo,[StringComparison]::Ordinal)
+        while($at -ge 0 -and $at -lt $hi){ for($k=$at; $k -lt ($at+$hn.Length); $k++){ $mask[$k]=$true }; $at=$dn.IndexOf($hn,$at+$hn.Length,[StringComparison]::Ordinal) }
+      }
+      $sb=New-Object Text.StringBuilder
+      for($k=$lo; $k -le $hi; $k++){
+        if($k -lt $hi -and -not $mask[$k]){ [void]$sb.Append($dn[$k]); continue }
+        if($sb.Length){
+          $frag=($sb.ToString() -replace '^[\s\W]+|[\s\W]+$','')
+          if(@($frag -split '\s+' | Where-Object { $_ }).Count -ge 6 -and [regex]::Matches($frag,'[a-z]{3,}').Count -ge 4){ $added += [ordered]@{ text=$frag; protected=$false } }
+          [void]$sb.Clear()
+        }
+      }
+    }
+  }
+  return [ordered]@{ units=$nUnits; kept=$nKept; removed=@($removed); added=@($added); protectedOk=$okP; protectedWhy=$whyP; protectedMissing=@($protMiss); hasLink=(Test-LooseCredential $delivered) }
+}
+# Can the final-sent entry be copied from swydee's report entry? Returns @{ ok; why }.
+function Get-SyncDecision($cmp){
+  if([int]$cmp.units -eq 0){ return @{ ok=$false; why="swydee's archived report has no text to compare" } }
+  if(([double]$cmp.kept / [double]$cmp.units) -lt $script:MinMatch){ return @{ ok=$false; why=("only {0} of {1} of swydee's sentences are in it - a different or rewritten report" -f $cmp.kept,$cmp.units) } }
+  if(-not $cmp.protectedOk){ return @{ ok=$false; why=[string]$cmp.protectedWhy } }
+  return @{ ok=$true; why=$null }
+}
+# The analyst's edits in words, for the entry's corrections. Added passages are left out when the
+# delivered file carries a share link anywhere (a split link could span passages) or a passage does.
+function Format-SentEdits($cmp){
+  $parts=@()
+  foreach($r in @($cmp.removed)){ $parts += ("removed from '{0}': ""{1}""" -f $r.section,$r.text) }
+  $nAdd=@($cmp.added).Count; $kept=0
+  if(-not $cmp.hasLink){ foreach($a in @($cmp.added)){ if(-not (Test-LooseCredential ([string]$a.text))){ $parts += ("added: ""{0}""" -f $a.text); $kept++ } } }
+  if($nAdd -gt $kept){ $parts += ("{0} added passage(s) not recorded because the file carries a share link" -f ($nAdd-$kept)) }
+  if($parts.Count -eq 0){ return $null }
+  $t="Before sending, the analyst edited swydee's text - " + ($parts -join '; ')
+  if($t.Length -gt $script:MaxText){ $t=$t.Substring(0,$script:MaxText-16) + ' ... (truncated)' }
+  return $t
+}
+function New-FinalSentEntry($rep,[string[]]$fileNames,[string]$runName,$cmp){
+  $edits=Format-SentEdits $cmp
+  $e=[ordered]@{ period=[string]$rep.period; kind='final-sent' }
+  $e.source=("{0} (as sent; recorded by -Sync from swydee's archived report {1}{2})" -f $fileNames[0],$runName,$(if($edits){', with the edits under corrections'}else{', unchanged'}))
+  if($rep.summary){ $e.summary=[string]$rep.summary }
+  # Data issues and account facts stay as swydee recorded them: cutting a data note from the client
+  # copy does not fix the data (the cut itself is recorded as a correction).
+  foreach($k in 'recommendations','followUps','dataIssues','accountFacts'){ $e[$k]=@($rep.$k | Where-Object { $null -ne $_ }) }
+  $corr=@($rep.corrections | Where-Object { $null -ne $_ })
+  if($edits){ $corr += [pscustomobject]@{ text=$edits } }
+  $e.corrections=$corr
+  $e.sourceFiles=@($fileNames)
+  $e.archiveRun=$runName
+  return [pscustomobject]$e
+}
+# pdftotext must be a real executable: a .cmd / .bat shim would hand the file name to cmd.exe.
+function Find-PdfToText([string]$given){
+  if($given){ if((Test-Path -LiteralPath $given -PathType Leaf) -and $given -match '(?i)\.exe$'){ return (Resolve-Path -LiteralPath $given).ProviderPath }; return $null }
+  $c=@(Get-Command pdftotext.exe -CommandType Application -ErrorAction SilentlyContinue | Where-Object { [string]$_.Source -match '(?i)\.exe$' } | Select-Object -First 1)
+  if($c.Count){ return [string]$c[0].Source }
+  foreach($p in @((Join-Path ([string]$env:ProgramFiles) 'Git\mingw64\bin\pdftotext.exe'),(Join-Path ([string]$env:LOCALAPPDATA) 'Programs\Git\mingw64\bin\pdftotext.exe'))){ if(Test-Path -LiteralPath $p -PathType Leaf){ return $p } }
+  return $null
+}
+# The delivered file's text: Markdown as is, HTML and .docx without markup (tracked deletions dropped),
+# PDF through pdftotext on a copy with a safe name, with a time limit. Returns @{ text } or @{ why }.
+function Get-DeliveredText($f,[string]$pdfTool){
+  $ext=$f.Extension.ToLower()
+  try {
+    if($ext -eq '.md'){ return @{ text=[IO.File]::ReadAllText($f.FullName,[Text.Encoding]::UTF8) } }
+    if($ext -in @('.html','.htm')){
+      $html=[IO.File]::ReadAllText($f.FullName,[Text.Encoding]::UTF8)
+      $html=$html -replace '(?is)<(script|style)\b.*?</\1>',' ' -replace '(?i)<(br|/p|/div|/li|/h[1-6]|/tr)\b[^>]*>',"`n" -replace '<[^>]+>',''
+      return @{ text=[Net.WebUtility]::HtmlDecode($html) }
+    }
+    if($ext -eq '.docx'){
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $z=[IO.Compression.ZipFile]::OpenRead($f.FullName)
+      try { $en=$z.GetEntry('word/document.xml'); if($null -eq $en){ return @{ why='no document text in the .docx' } }
+        if($en.Length -gt $script:DocxMaxBytes){ return @{ why='its document text is too large to read automatically' } }
+        $rd2=New-Object IO.StreamReader($en.Open()); try { $x=$rd2.ReadToEnd() } finally { $rd2.Dispose() } } finally { $z.Dispose() }
+      $x=$x -replace '(?s)<w:del\b[^>]*>.*?</w:del>','' -replace '</w:p>',"`n" -replace '<w:tab/>',' ' -replace '<[^>]+>',''
+      return @{ text=[Net.WebUtility]::HtmlDecode($x) }
+    }
+    if($ext -eq '.pdf'){
+      if(-not $pdfTool){ return @{ why='no pdftotext.exe found to read PDFs (it ships with Git for Windows and poppler; or pass -PdfToText <path to pdftotext.exe>)' } }
+      $work=Join-Path ([IO.Path]::GetTempPath()) ('swydee-sync-' + [guid]::NewGuid().ToString('N'))
+      New-Item -ItemType Directory -Force -Path $work | Out-Null
+      try {
+        $inPdf=Join-Path $work 'in.pdf'; $outTxt=Join-Path $work 'out.txt'
+        Copy-Item -LiteralPath $f.FullName -Destination $inPdf
+        $psi=New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName=$pdfTool; $psi.Arguments=('-enc UTF-8 -q "{0}" "{1}"' -f $inPdf,$outTxt)
+        $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true; $psi.WorkingDirectory=$work
+        $proc=[Diagnostics.Process]::Start($psi)
+        if(-not $proc.WaitForExit($script:PdfTimeoutMs)){ try { $proc.Kill() } catch {}; return @{ why='pdftotext did not finish in time' } }
+        if($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $outTxt)){ return @{ why=("pdftotext could not read it (exit {0})" -f $proc.ExitCode) } }
+        return @{ text=[IO.File]::ReadAllText($outTxt,[Text.Encoding]::UTF8) }
+      } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    return @{ why="$ext files cannot be read automatically" }
+  } catch { return @{ why=("could not be read: {0}" -f $_.Exception.Message) } }
+}
+# Every archived swydee report for a period (newest run first), from the run manifests.
+function Find-ArchivedReports([string]$clientDir,[string]$period){
+  $out=@()
+  if(-not (Test-Path -LiteralPath $clientDir)){ return $out }
+  foreach($sd in @(Get-ChildItem -LiteralPath $clientDir -Directory | Sort-Object Name -Descending)){
+    $mf=Join-Path $sd.FullName 'manifest.json'; if(-not (Test-Path -LiteralPath $mf)){ continue }
+    try { $man=[IO.File]::ReadAllText($mf) | ConvertFrom-Json } catch { continue }
+    $m=[regex]::Match([string]$man.periodLabel,'^(20[0-9]{2}-[0-9]{2}-[0-9]{2})\.\.(20[0-9]{2}-[0-9]{2}-[0-9]{2})')
+    if(-not $m.Success -or (Get-PeriodFromRange $m.Groups[1].Value $m.Groups[2].Value) -ne $period){ continue }
+    $rf=@($man.files | Where-Object { [string]$_.role -eq 'report' } | Select-Object -First 1)
+    if($rf.Count -eq 0 -or [string]$rf[0].name -match '[\\/]|\.\.'){ continue }
+    $rp=Join-Path $sd.FullName ([string]$rf[0].name)
+    if(Test-Path -LiteralPath $rp -PathType Leaf){ $out += [ordered]@{ run=$sd.Name; path=$rp } }
+  }
+  return $out
+}
+function Save-Trail($trail,[string]$clientDir,[string]$trailPath){
+  if(-not (Test-Path -LiteralPath $clientDir)){ New-Item -ItemType Directory -Force -Path $clientDir | Out-Null }
+  $json = ConvertTo-Json -InputObject $trail -Depth 20
+  Assert-NoCredential $json
+  $tmpJ="$trailPath.tmp"
+  [IO.File]::WriteAllText($tmpJ,$json,(New-Object Text.UTF8Encoding($false)))
+  if(Test-Path -LiteralPath $trailPath){ [IO.File]::Replace($tmpJ,$trailPath,"$trailPath.bak") } else { [IO.File]::Move($tmpJ,$trailPath) }
+}
+
 if($DefineOnly){ return }
 
 function Fail($m,$c){ [Console]::Error.WriteLine([string]$m); exit [int]$c }
-$modes=@($Show,$ExportNotes,$Add,$List,$Gate | Where-Object { $_ }).Count
-if($modes -ne 1){ Fail 'choose exactly one of -Show, -ExportNotes, -Add, -List, -Gate' 2 }
+$modes=@($Show,$ExportNotes,$Add,$List,$Gate,$Sync | Where-Object { $_ }).Count
+if($modes -ne 1){ Fail 'choose exactly one of -Show, -ExportNotes, -Add, -List, -Gate, -Sync' 2 }
 if(-not $Client -and -not $ClientId){ Fail '-Client (or -ClientId) is required' 2 }
 # Only -Add creates the archive root; every other mode is read-only.
 if(Test-Path -LiteralPath $ArchiveRoot){ $rootFull=(Resolve-Path -LiteralPath $ArchiveRoot).ProviderPath; $reg=Read-ClientRegistry $rootFull }
@@ -412,6 +694,10 @@ if($Gate){
   if($archNotes.Count){ $L.Add(''); $L.Add('Archived runs not checked:'); foreach($a in $archNotes){ $L.Add("- $a") } }
   if(@($v.blocking).Count){
     $L.Add('')
+    if(@($v.blocking | Where-Object { $_.status -eq 'NEEDS-FINAL-SENT' }).Count){
+      $syncArg=''; if($rd -and $rdHow -eq 'given'){ $syncArg=' -ReportsDir "' + $rd + '"' }
+      $L.Add('  First run Manage-SwydoContext.ps1 -Sync -Client "' + [string]$res.name + '"' + $syncArg + ': it records a delivered report whose recommendations were sent as swydee wrote them, by comparing it with the archived run.')
+    }
     $L.Add('To backfill, oldest blocking period first:')
     $L.Add("  1. Read the delivered report(s) listed (the PDF as sent outranks a Markdown copy); for an archive-only period read the archived report file under $dir.")
     $L.Add("  2. Write one entry per period: kind 'final-sent' for a delivered report, 'report' for an archived swydee run; its recommendations (R1..), data issues (D1..), account facts, sourceFiles, and followUps on the previous period's recommendations (done / partly / not-done / superseded, only where the later report shows it).")
@@ -422,6 +708,109 @@ if($Gate){
   Assert-NoCredential ($L -join "`n")
   Write-Output ($L -join "`n")
   if($pass){ exit 0 } else { exit 3 }
+}
+if($Sync){
+  if($Window -lt 1){ Fail '-Window must be 1 or more' 2 }
+  # Same folder rules as -Gate, except the unconfirmed .\reports fallback: -Sync writes, so it acts only
+  # on a folder that was given or that the trail remembers.
+  $rd=$null
+  if($ReportsDir){ if(-not (Test-Path -LiteralPath $ReportsDir -PathType Container)){ Fail "-ReportsDir '$ReportsDir' is not a folder" 2 }; $rd=(Resolve-Path -LiteralPath $ReportsDir).ProviderPath }
+  elseif($trail.reportsDir -and (Test-Path -LiteralPath $trail.reportsDir -PathType Container)){ $rd=[string]$trail.reportsDir }
+  if(-not $rd){ Write-Output "SYNC: no delivered-reports folder known for '$($res.name)' - nothing recorded. Pass -ReportsDir <folder>; the gate asks for it too."; exit 3 }
+  $pdfTool=Find-PdfToText $PdfToText
+  if($PdfToText -and -not $pdfTool){ Fail "-PdfToText '$PdfToText' is not a pdftotext .exe file" 2 }
+  $named=@{}; foreach($e in @($trail.entries)){ foreach($x in @($e.sourceFiles)){ if($x){ $named[[string]$x]=$true } } }
+  $L=New-Object System.Collections.Generic.List[string]; $review=New-Object System.Collections.Generic.List[string]
+  $recorded=0; $already=0; $script:SyncOlder=0; $changed=$false
+  $files=@(Get-ChildItem -LiteralPath $rd -File | Where-Object { Test-DeliveredFile $_ } | Sort-Object Name)
+  # The gate's window: the most recent -Window delivered periods. A file outside it is recorded when it
+  # can be, but is never listed for a read (the gate does not require it).
+  $script:SyncWin=@($files | ForEach-Object { $q=Get-FilePeriod $_; if($q){ [string]$q.period } } | Select-Object -Unique | Sort-Object @{ Expression={ Get-PeriodKey $_ }; Descending=$true } | Select-Object -First $Window)
+  function Add-SyncReview([string]$per,[string]$msg){ if($script:SyncWin -contains $per){ $review.Add($msg) } else { $script:SyncOlder++ } }
+  # Group the files not yet on record by period; every copy of a period is decided together.
+  $groups=[ordered]@{}; $conf=@{}
+  foreach($f in $files){
+    if($named.ContainsKey($f.Name)){ $already++; continue }
+    $r=Get-FilePeriod $f
+    if(-not $r){ $review.Add("- $($f.Name): could not be dated - open it and record it (the gate lists it too)"); continue }
+    $per=[string]$r.period
+    if($r.conflict){ $conf[$f.Name]=("- $($f.Name): dated $per ($($r.how)), but $($r.conflict) - confirm the period, then record it") }
+    if(-not $groups.Contains($per)){ $groups[$per]=@() }
+    $groups[$per] += $f
+  }
+  foreach($per in @($groups.Keys)){
+    $gf=@($groups[$per] | Sort-Object @{ Expression={ $rk=$script:ExtRank[$_.Extension.ToLower()]; if($null -eq $rk){ 9 } else { $rk } } }, Name)
+    $fs=@($trail.entries | Where-Object { [string]$_.period -eq $per -and [string]$_.kind -eq 'final-sent' } | Select-Object -First 1)
+    if($fs.Count){
+      # Already recorded. A copy the entry does not name is listed when the entry names its files (an
+      # entry written before sourceFiles existed is left alone); -Sync never replaces a final-sent entry.
+      foreach($f in $gf){
+        if(@($fs[0].sourceFiles | Where-Object { $_ }).Count){ Add-SyncReview $per ("- $($f.Name) ($per): the period's final-sent entry does not name this file - if it is another copy of what was sent, add it to that entry's sourceFiles; if it replaced it, record the period again") }
+        else { $already++ }
+      }
+      continue
+    }
+    # A file whose period is uncertain is never recorded automatically (it may belong to another month).
+    $unsure=@($gf | Where-Object { $conf.ContainsKey($_.Name) })
+    if($unsure.Count){ foreach($f in $unsure){ Add-SyncReview $per $conf[$f.Name] }; continue }
+    $names=@($gf | ForEach-Object { $_.Name }); $nm=$names -join ', '
+    $rep=@($trail.entries | Where-Object { [string]$_.period -eq $per -and [string]$_.kind -eq 'report' } | Select-Object -First 1)
+    if($rep.Count -eq 0){ Add-SyncReview $per ("- $nm ($per): no swydee report entry for $per to copy from - read it and record a final-sent entry"); continue }
+    # The run the report entry came from: named in archiveRun, or - for an entry that does not name it -
+    # any archived run for the period, provided they all carry the same recommendations.
+    $runs=@(Find-ArchivedReports $dir $per)
+    if($rep[0].archiveRun){ $runs=@($runs | Where-Object { $_.run -eq [string]$rep[0].archiveRun }) }
+    if($runs.Count -eq 0){ Add-SyncReview $per ("- $nm ($per): no archived swydee report for $per$(if($rep[0].archiveRun){" (run $([string]$rep[0].archiveRun))"}) to compare it with - read it and record a final-sent entry"); continue }
+    $runMd=@{}; foreach($run in $runs){ $runMd[$run.run]=[IO.File]::ReadAllText($run.path,[Text.Encoding]::UTF8) }
+    if(-not $rep[0].archiveRun -and $runs.Count -gt 1){
+      $distinct=@($runs | ForEach-Object { Get-ProtectedText (Split-ReportItems $runMd[$_.run]) } | Select-Object -Unique)
+      if($distinct.Count -gt 1){ Add-SyncReview $per ("- $nm ($per): $($runs.Count) archived swydee runs for $per make different recommendations and the report entry does not name its run (archiveRun) - read it and record a final-sent entry"); continue }
+    }
+    $verdicts=@(); $why=$null
+    foreach($f in $gf){
+      $dt=Get-DeliveredText $f $pdfTool
+      if($dt.why){ $why="- $($f.Name) ($per): $($dt.why) - read it and record a final-sent entry"; break }
+      $best=$null
+      foreach($run in $runs){
+        $cmp=Compare-SentReport $runMd[$run.run] ([string]$dt.text)
+        $score=$(if($cmp.units){ [double]$cmp.kept / [double]$cmp.units } else { 0 })
+        if($null -eq $best -or $score -gt $best.score){ $best=@{ run=$run.run; cmp=$cmp; score=$score } }
+      }
+      $dec=Get-SyncDecision $best.cmp
+      $stat=("{0} of {1} of swydee's sentences found, {2} cut, {3} added; compared with archived run {4}" -f $best.cmp.kept,$best.cmp.units,@($best.cmp.removed).Count,@($best.cmp.added).Count,$best.run)
+      if(-not $dec.ok){
+        $why="- $($f.Name) ($per): $($dec.why) - read it and record a final-sent entry ($stat)"
+        $miss=@(@($best.cmp.protectedMissing) | Where-Object { -not (Test-LooseCredential ([string]$_.text)) })
+        if($miss.Count){ $why += "`n    swydee's lines not found as written:"; foreach($pm in $miss){ $why += ("`n    - [{0}] {1}" -f $pm.section,$pm.text) } }
+        break
+      }
+      $verdicts += @{ file=$f; best=$best; stat=$stat }
+    }
+    if($why){ if($gf.Count -gt 1){ $why += "`n    (other copies for ${per}: $nm)" }; Add-SyncReview $per $why; continue }
+    $top=$verdicts[0]
+    $ne=New-FinalSentEntry $rep[0] $names $top.best.run $top.best.cmp
+    $bad=@(Test-TrailEntry $ne)
+    if($bad.Count){ Add-SyncReview $per ("- $nm ($per): the copied entry fails validation ($($bad -join '; ')) - record it by hand"); continue }
+    $neJson=ConvertTo-Json -InputObject $ne -Depth 20
+    if(Test-LooseCredential $neJson){ Add-SyncReview $per ("- $nm ($per): the copied entry would carry a share link - record it by hand"); continue }
+    $ne | Add-Member -NotePropertyName recordedAt -NotePropertyValue ((Get-Date).ToString('o')) -Force
+    $trail.entries=@(@($trail.entries | Where-Object { -not ([string]$_.period -eq $per -and [string]$_.kind -eq 'final-sent') }) + @($ne))
+    foreach($n in $names){ $named[$n]=$true }
+    $recorded++; $changed=$true
+    $L.Add("- $nm`: recorded as final-sent for $per ($($top.stat))")
+  }
+  $head=("SYNC for '{0}': {1} period(s) recorded, {2} need a read, {3} file(s) already on record, {4} older than the last {5} periods left alone. Folder: {6}" -f $res.name,$recorded,$review.Count,$already,$script:SyncOlder,$Window,$rd)
+  $outL=@($head) + @($L)
+  if($review.Count){ $outL += ''; $outL += 'Need a read (the gate blocks on any period in its window that still has no final-sent entry):'; $outL += @($review) }
+  $txtOut=($outL -join "`n")
+  # Everything is checked before anything is written: a refused output leaves the trail untouched.
+  if((Test-LooseCredential $txtOut)){ Fail 'SYNC refused: its output would carry a share link - nothing was recorded' 1 }
+  if($changed){
+    if($ReportsDir){ $trail.reportsDir=$rd }
+    Save-Trail $trail $dir $path
+  }
+  Write-Output $txtOut
+  if($review.Count){ exit 3 } else { exit 0 }
 }
 if($List){
   if(@($trail.entries).Count -eq 0){ Write-Host "no context trail for '$($res.name)' ($path)"; exit 0 }
@@ -461,12 +850,7 @@ if($Add){
   $kept=@($trail.entries | Where-Object { -not (([string]$_.period -eq [string]$e.period) -and ([string]$_.kind -eq [string]$e.kind)) })
   $trail.entries=@($kept + @($e))
   if($ReportsDir){ if(-not (Test-Path -LiteralPath $ReportsDir -PathType Container)){ Fail "-ReportsDir '$ReportsDir' is not a folder" 2 }; $trail.reportsDir=(Resolve-Path -LiteralPath $ReportsDir).ProviderPath }
-  if(-not (Test-Path -LiteralPath $dir)){ New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-  $json = ConvertTo-Json -InputObject $trail -Depth 20
-  Assert-NoCredential $json
-  $tmp="$path.tmp"
-  [IO.File]::WriteAllText($tmp,$json,(New-Object Text.UTF8Encoding($false)))
-  if(Test-Path -LiteralPath $path){ [IO.File]::Replace($tmp,$path,"$path.bak") } else { [IO.File]::Move($tmp,$path) }
+  Save-Trail $trail $dir $path
   Write-Host ("{0} {1} entry for {2} -> {3}" -f $verb, $e.kind, $e.period, $path)
   exit 0
 }

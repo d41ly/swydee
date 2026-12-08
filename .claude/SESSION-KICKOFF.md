@@ -2,7 +2,7 @@
 
 <!-- kickoff-manifest: v1.1 · instantiated from coding-governance skills/session-kickoff/MANIFEST-TEMPLATE.md -->
 <!-- manifest-audit
-last-audit: 2026-12-08T02:36:21+02:00 @ b88a80cb4a58ec04e388ab17af6b4f95f605e8ca
+last-audit: 2026-12-08T15:03:33+02:00 @ e23e8eb604dd1e08f2cefe17a3ddd9796f5c6f75
 watch: AGENTS.md; skill; tests; tools; scripts; memory-tree; memory-recall; .memory-tree.conf
 verify-paths: AGENTS.md; memory/builds/aCanonicalClient/spec/2026-07-07-spec-aCanonicalClient-1.md; tools/gate-legs.json
 check-script: scripts/manifest-check.sh
@@ -82,7 +82,7 @@ completes.
 | Trend / ledger pipeline | `memory/DECISIONS.md` §trend (U1–U5 master spec + units index) · §analysis (U7b) | `skill/scripts/Sync-SwydoTrend.ps1`, `ConvertTo-SwydoTrendFacts.ps1`, `Update-SwydoLedger.ps1`, `Analyze-SwydoTrend.ps1` · `tests/Test-Sync.ps1`, `tests/Test-TrendFacts.ps1`, `tests/Test-Ledger.ps1`, `tests/Test-TrendAnalyze.ps1` |
 | Closer (report number verification) | `SKILL_BUILD_SPEC.md` §13.1 | `skill/scripts/Test-ReportNumbers.ps1` · `tests/Test-Closer.ps1` |
 | Archive / client registry | `memory/DECISIONS.md` §trend (U1) | `skill/scripts/Manage-SwydoArchive.ps1` · `tests/Test-Archive.ps1` |
-| Context trail + backfill gate | `memory/DECISIONS.md` §orchestration (ORCH-aPrevPass-1) · `skill/SKILL.md` steps 2c and 7b | `skill/scripts/Manage-SwydoContext.ps1` · `tests/Test-Context.ps1` |
+| Context trail + backfill gate + delivered-report sync | `memory/DECISIONS.md` §orchestration (ORCH-aPrevPass-1, ORCH-aPrevPass-3) · `skill/SKILL.md` steps 2c and 7b | `skill/scripts/Manage-SwydoContext.ps1` · `tests/Test-Context.ps1` |
 | Skill orchestration + report voice | `skill/SKILL.md` · `skill/analysis-playbook.md` (how to analyze) · `skill/report-template.md` (report shape) · `memory/DECISIONS.md` §orchestration | `skill/SKILL.md` |
 | Governance chain itself | `AGENTS.md` · `memory/HYGIENE.md` · `memory/README.md` | `tools/run-gates.sh` · `tools/gate-legs.json` |
 
@@ -105,9 +105,10 @@ from the repo root).
 
 ALL suites re-run green on every unit, not just the touched one (green-count contract: a unit is
 additive on its suite's count; other suites' counts stay unchanged). Baseline at adoption:
-2387 assertions across the 11 suites after EXTR-aPrevPass-1 + ORCH-aPrevPass-1 (ORCH-aPrevPass-1 added the Context suite) --
+2436 assertions across the 11 suites after ORCH-aPrevPass-3 (ORCH-aPrevPass-1 added the Context suite) --
 the total is the SUM of the per-suite figures, so an arithmetic slip is self-evident: Extractor 555,
-Analyze 806, ResolveMetric 270, Forecast 256, Closer 184, TrendAnalyze 76, TrendFacts 24, Archive 94, Ledger 50, Sync 4, Context 68.
+Analyze 806, ResolveMetric 270, Forecast 256, Closer 184, TrendAnalyze 76, TrendFacts 24, Archive 94, Ledger 50, Sync 4, Context 117.
+Was 2387 after EXTR-aPrevPass-1 + ORCH-aPrevPass-1 (Context 68).
 Was 2045 across 10 suites after ANLZ-aModeledGap-8 (ANLZ-aDerivedMetric-1 added the ResolveMetric suite).
 Was 1977 after ANLZ-aDerivedMetric-1, 1678 after ANLZ-aModeledGap-1 alone, and 1484 across 8 suites after EXTR-aStrictSchema-1 + the ANOM_BUDGET_CONSTRAINED impression-share fix.
 Was 1473 after EXTR-aStrictSchema-1 alone (1446 after the impression-share fix alone),
