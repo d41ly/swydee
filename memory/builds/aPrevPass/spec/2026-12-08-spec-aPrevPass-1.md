@@ -1,6 +1,6 @@
 # EXTR-aPrevPass-1 — the previous period seen in full (previous-only rows, full previous month, pinned period)
 
-**Status:** INPROGRESS · rev-2 · 2026-12-08 · node a · Tier-2 · base e715bdde · streams extraction+analysis · review 2026-12-08-review-aPrevPass-1
+**Status:** CLOSED · rev-2 · 2026-12-08 · node a · Tier-2 · base e715bdde · streams extraction+analysis · review 2026-12-08-review-aPrevPass-1 · landed b88a80c
 
 ## 1. Goal
 

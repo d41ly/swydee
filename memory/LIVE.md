@@ -7,5 +7,4 @@ terminal status. Nothing here is edited by hand.
 | Build | Status | Node | Opened | Streams | Ids |
 |---|---|---|---|---|---|
 | [aCandidTally](builds/aCandidTally/README.md) | INPROGRESS | a | 2026-08-05 | analysis | ANLZ-aCandidTally-1/-2 |
-| [aPrevPass](builds/aPrevPass/README.md) | INPROGRESS | a | 2026-12-08 | extraction+analysis+orchestration | EXTR-aPrevPass-1/-3 + ANLZ-aPrevPass-1/-3 + ORCH-aPrevPass-1/-2 |
 | [aUniformLattice](builds/aUniformLattice/README.md) | INPROGRESS | a | 2026-08-04 | analysis+extraction+orchestration | ANLZ-aUniformLattice-1/-10 + EXTR-aUniformLattice-1 + ORCH-aUniformLattice-1/-3 |

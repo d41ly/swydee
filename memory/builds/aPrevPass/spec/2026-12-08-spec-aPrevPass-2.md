@@ -1,6 +1,6 @@
 # ORCH-aPrevPass-1 — a context trail per client, and a gate that backfills it from delivered reports
 
-**Status:** INPROGRESS · rev-2 · 2026-12-08 · node a · Tier-2 · base e715bdde · streams orchestration · review 2026-12-08-review-aPrevPass-1
+**Status:** CLOSED · rev-2 · 2026-12-08 · node a · Tier-2 · base e715bdde · streams orchestration · review 2026-12-08-review-aPrevPass-1 · landed b88a80c
 
 ## 1. Goal
 
