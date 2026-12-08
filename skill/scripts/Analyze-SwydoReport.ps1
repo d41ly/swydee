@@ -24,7 +24,7 @@ param(
   [double]$BrandSharePct = 25.0,# U10/D11: rule (b) dominance gate - matched brand set must be >= this % of outcome total
   [double]$ScopeFullPct = 0.95, # ANLZ-9 D2: widgetTotal/canonicalTotal at or above this => full scope, no disclosure
   [double]$ScopeOverPct = 1.05, # ANLZ-9 D2: above this the widget total EXCEEDS the account total (a cross-tab), disclosed
-  [string[]]$NotesFile,         # optional plain-text context/notes file(s) ingested as annotations (client-supplied)
+  [string[]]$NotesFile,         # optional plain-text notes file(s) ingested as annotations: the account owner's internal notes for the analyst, never shown to the client
   [switch]$DefineOnly
 )
 $ErrorActionPreference = "Stop"
@@ -309,26 +309,43 @@ function Total-Row($w){
 # scoping would let this function see the run body's $platforms and work end-to-end while failing
 # in every -DefineOnly fixture, which is the worst possible shape for a bug.
 # Returns @{ clause; scope } - clause is '' when nothing needs disclosing.
-function Get-ScopeDisclosure($canon,$metric,$widgetTotal,$pname,$mlabel,$wUnit,$wCurrency){
+# $window 'previous' (EXTR-aPrevPass-1): judge a PREVIOUS-window widget total against the account's
+# previous-window cell (the matrix cell's `previous`, already gated by compareUntrusted). Same ladder,
+# same clause shape with "previous-period" before the metric label; its scope carries window='previous'.
+# The default path is byte-identical to before.
+function Get-ScopeDisclosure($canon,$metric,$widgetTotal,$pname,$mlabel,$wUnit,$wCurrency,$window){
+  $isPrev = ([string]$window -eq 'previous')
   $none=[ordered]@{ widgetTotal=$widgetTotal; canonicalTotal=$null; sharePct=$null }
+  if($isPrev){ $none.window='previous' }
   if(-not $canon -or -not $metric){ return @{ clause=''; scope=$none } }
+  if($null -eq $widgetTotal){ return @{ clause=''; scope=$none } }   # no widget total => nothing to compare ([double]$null would read as a 0% subset)
   $mprov = Get-MetricProviderId $metric          # the METRIC's provider, not the widget's - they differ
   if(-not $mprov -or -not $canon.Contains($mprov)){ return @{ clause=''; scope=$none } }
   $pf=$canon[$mprov]
   $mid=[string]$metric.id
   if(-not $pf.metrics -or -not $pf.metrics.Contains($mid)){ return @{ clause=''; scope=$none } }
   $cell=$pf.metrics[$mid]
-  $ct=$cell.current
+  $ct=$(if($isPrev){ $cell.previous } else { $cell.current })
   if(-not ($ct -is [double] -or $ct -is [int] -or $ct -is [long] -or $ct -is [decimal])){ return @{ clause=''; scope=$none } }
   if([double]$ct -eq 0){ return @{ clause=''; scope=$none } }          # never divide by it
   if(-not (Test-SameBasis $wUnit $wCurrency $cell.unit $cell.currency)){ return @{ clause=''; scope=$none } }
   $r = [double]$widgetTotal / [double]$ct
   $p = [math]::Round($r*100,0)
   $sc=[ordered]@{ widgetTotal=$widgetTotal; canonicalTotal=$ct; sharePct=$p }
+  if($isPrev){ $sc.window='previous' }
+  $ml = $(if($isPrev){ "previous-period $mlabel" } else { $mlabel })
   if($r -gt $script:ScopeOverPct){
-    return @{ clause=(" - against a widget total " + [math]::Round($r,1) + "x the account $mlabel"); scope=$sc } }
+    return @{ clause=(" - against a widget total " + [math]::Round($r,1) + "x the account $ml"); scope=$sc } }
   if($r -ge $script:ScopeFullPct){ return @{ clause=''; scope=$sc } }
-  return @{ clause=(" - within a $p% subset of $pname $mlabel"); scope=$sc }
+  return @{ clause=(" - within a $p% subset of $pname $ml"); scope=$sc }
+}
+# EXTR-aPrevPass-1: a breakdown row the extractor added because it exists ONLY in the previous window
+# (current = 0 for additive metrics, $null otherwise). Accepts a JSON object or a dictionary.
+function Test-PreviousOnlyRow($row){
+  if($null -eq $row){ return $false }
+  if($row -is [System.Collections.IDictionary]){ return [bool]($row.Contains('previousOnly') -and $row['previousOnly'] -eq $true) }
+  $p=$row.PSObject.Properties['previousOnly']
+  return [bool]($p -and $p.Value -eq $true)
 }
 function Get-BreakdownFindings($w,$clientName,$canon){
   $out=[System.Collections.ArrayList]@()
@@ -354,10 +371,51 @@ function Get-BreakdownFindings($w,$clientName,$canon){
     $ptot=Row-Cur $tr $pkey; $ptotPrev=Row-Cmp $tr $pkey
     # ANLZ-9 D2: one disclosure for every rule below that measures against the primary metric.
     $sdP = Get-ScopeDisclosure $canon $primary $ptot $pname $plabel $primary.unit $cc
+    # EXTR-aPrevPass-1: the previous-window disclosure for ANOM_PREVIOUS_ONLY, whose share is of the
+    # widget's PREVIOUS total - so the subset it may be is the previous window's, not the current one's.
+    $sdPrev = Get-ScopeDisclosure $canon $primary $ptotPrev $pname $plabel $primary.unit $cc 'previous'
     $totDelta=Get-DeltaPct $ptot $ptotPrev
+    # EXTR-aPrevPass-1: rows that exist ONLY in the previous window sit inside the previous total and
+    # contribute nothing to the current one, so the total's change mixes a change in WHAT IS COUNTED
+    # with performance (the incident: 517 of 615.59 previous conversions were an action excluded this
+    # period, so total -83.7% made every surviving row "diverge"). Divergence is therefore judged
+    # against the total EXCLUDING those rows (previous total minus their previous values), and the
+    # statement says so. When that cannot be computed honestly (a previous-only row without a readable
+    # previous value, no previous total, or nothing left after the subtraction) divergence is skipped
+    # for this widget rather than measured against the polluted total.
+    $poRowsF=@($detail | Where-Object { Test-PreviousOnlyRow $_ })
+    $totExclPO=$false
+    if($poRowsF.Count -gt 0){
+      $poSum=0.0; $poOk=($null -ne $ptotPrev)
+      foreach($por in $poRowsF){ $pv=Row-Cmp $por $pkey; if($null -eq $pv){ $poOk=$false; break }; $poSum+=[double]$pv }
+      $totDelta=$null
+      if($poOk){ $adjPrev=[double]$ptotPrev-$poSum; if($adjPrev -gt 0){ $totDelta=Get-DeltaPct $ptot $adjPrev; $totExclPO=$true } }
+    }
+    $totWord=$(if($totExclPO){ "the $plabel total excluding rows that exist only in the previous period" } else { "the $plabel total" })
     $nNP=0; $nDiv=0
     foreach($r in $detail){
       $rv=Row-Cur $r $pkey; $rp=Row-Cmp $r $pkey
+      # EXTR-aPrevPass-1: a row that exists ONLY in the previous window (the extractor's separate
+      # previous-period pull found it; the current pull returned no such row). Never capped: each one
+      # may be a change in what the total counts (an excluded conversion action), not performance.
+      # Checked BEFORE the null-current skip: a previous-only row carries current $null for any metric
+      # the extractor's additive mirror (Test-PrevPassAdditive) does not count as additive, and it must
+      # never fall through to NEW / PAUSED / divergence either way.
+      if(Test-PreviousOnlyRow $r){
+        if($null -ne $rp -and $rp -gt 0){
+          # Severity on the RAW ratio (round-half-to-even would make 4.6% major and 4.5% info); the
+          # share is rounded only for display. No previous total => share unknown => major (fail closed).
+          $pratio = if($null -ne $ptotPrev -and $ptotPrev -gt 0){ [double]$rp/[double]$ptotPrev } else { $null }
+          $sevPO = if($null -eq $pratio -or $pratio -ge 0.05){ 'major' } else { 'info' }
+          $pshare = if($null -ne $pratio){ [math]::Round($pratio*100,0) } else { $null }
+          $shareTxt = if($null -eq $pshare){ " - the previous period's $plabel total is not available, so its share of that total is unknown" } elseif($pshare -lt 1){ " - under 1% of the previous period's $plabel" } else { " - $pshare% of the previous period's $plabel" }
+          $evPO=[ordered]@{ previous=(Format-Metric $primary.id $primary.unit $rp $cc) }; if($null -ne $pshare -and $pshare -ge 1){ $evPO.previousShare="$pshare%" }
+          [void]$out.Add([ordered]@{ ruleId='ANOM_PREVIOUS_ONLY'; severity=$sevPO; platform=$pname; widget=$dimName; dimension=$dimFull; metricId=[string]$primary.id; scope=$sdPrev.scope
+            statement="${pname} by ${dimFull}: '$(Row-LabelFull $r)' appears only in the previous period ($plabel $(Format-Metric $primary.id $primary.unit $rp $cc) then, no row this period)$shareTxt$($sdPrev.clause); check whether it was excluded from the $plabel total or stopped, before reading the change in $plabel as performance"
+            evidence=$evPO })
+        }
+        continue
+      }
       if($null -eq $rv -or $null -eq $rp){ continue }
       $share=if($ptot -and $ptot -gt 0){ $rv/$ptot } else { 0 }
       if($rv -gt 0 -and $rp -eq 0 -and $share -ge 0.05 -and $nNP -lt 5){ $nNP++
@@ -368,7 +426,7 @@ function Get-BreakdownFindings($w,$clientName,$canon){
         $rd=Get-DeltaPct $rv $rp
         if($null -ne $rd){ $diverges=(($rd -gt 0) -ne ($totDelta -gt 0)) -or ([math]::Abs($rd-$totDelta) -ge 50)
           if($diverges){ $nDiv++
-            [void]$out.Add([ordered]@{ ruleId='ANOM_SEGMENT_DIVERGENCE'; severity='info'; platform=$pname; widget=$dimName; dimension=$dimFull; metricId=[string]$primary.id; scope=$sdP.scope; statement="${pname} by ${dimFull}: '$(Row-Label $r)' $plabel moved $(Format-Delta $rd) vs the $plabel total $(Format-Delta $totDelta)"; evidence=[ordered]@{ rowDelta=(Format-Delta $rd); totalDelta=(Format-Delta $totDelta) } }) } } }
+            [void]$out.Add([ordered]@{ ruleId='ANOM_SEGMENT_DIVERGENCE'; severity='info'; platform=$pname; widget=$dimName; dimension=$dimFull; metricId=[string]$primary.id; scope=$sdP.scope; statement="${pname} by ${dimFull}: '$(Row-Label $r)' $plabel moved $(Format-Delta $rd) vs $totWord $(Format-Delta $totDelta)"; evidence=[ordered]@{ rowDelta=(Format-Delta $rd); totalDelta=(Format-Delta $totDelta) } }) } } }
     }
   }
   # config-driven effort->result + share-mismatch
@@ -551,10 +609,19 @@ function Get-Breakdown($w, $cap, $mustLabels){
   foreach($r in $top){
     $vals=[ordered]@{}
     $valsById=[ordered]@{}
+    # EXTR-aPrevPass-1: a row that exists ONLY in the previous window has no current value (the
+    # extractor's current 0 is a placeholder, not a measurement), so its cells carry NO current display
+    # and NO delta, and hasComparison=$false: "fell 100.0% to 0" must not trace. displayPrevious stays,
+    # so "517 in the previous period" still traces as a plain figure.
+    $isPO = Test-PreviousOnlyRow $r
     foreach($m in $mets){
       # --- values: display-name keyed, byte-for-byte unchanged ---
       $cur=Row-Cur $r $m.name
-      if($null -ne $cur){
+      if($isPO){
+        $cmpPO=Row-Cmp $r $m.name
+        if($null -ne $cmpPO -and -not $vals.Contains([string]$m.name)){ $vals[[string]$m.name]=[ordered]@{ type=(Metric-Type $m.id $m.unit $cc); hasComparison=$false; displayPrevious=(Format-Metric $m.id $m.unit $cmpPO $cc) } }
+      }
+      elseif($null -ne $cur){
         $cell=[ordered]@{ display=(Format-Metric $m.id $m.unit $cur $cc); type=(Metric-Type $m.id $m.unit $cc) }
         $cmp=Row-Cmp $r $m.name
         if($null -ne $cmp){ $cell.hasComparison=$true; $cell.displayPrevious=(Format-Metric $m.id $m.unit $cmp $cc); $d=Get-DeltaPct $cur $cmp; if($null -ne $d){ $cell.delta=(Format-Delta $d) } } else { $cell.hasComparison=$false }
@@ -587,7 +654,11 @@ function Get-Breakdown($w, $cap, $mustLabels){
         # guess. A collided schemaVersion-2 document therefore GAINS the entries it used to omit.
         if(-not [string]::IsNullOrEmpty($ck)){
           $curById=Row-Cur $r $ck
-          if($null -ne $curById){
+          if($isPO){
+            $cmpPOById=Row-Cmp $r $ck
+            if($null -ne $cmpPOById){ $valsById[[string]$m.id]=[ordered]@{ type=(Metric-Type $m.id $m.unit $cc); hasComparison=$false; displayPrevious=(Format-Metric $m.id $m.unit $cmpPOById $cc) } }
+          }
+          elseif($null -ne $curById){
             $cellById=[ordered]@{ display=(Format-Metric $m.id $m.unit $curById $cc); type=(Metric-Type $m.id $m.unit $cc) }
             $cmpById=Row-Cmp $r $ck
             if($null -ne $cmpById){ $cellById.hasComparison=$true; $cellById.displayPrevious=(Format-Metric $m.id $m.unit $cmpById $cc); $d2=Get-DeltaPct $curById $cmpById; if($null -ne $d2){ $cellById.delta=(Format-Delta $d2) } } else { $cellById.hasComparison=$false }
@@ -597,6 +668,7 @@ function Get-Breakdown($w, $cap, $mustLabels){
       }
     }
     $rowOut=[ordered]@{ label=[string](Row-Label $r); values=$vals; valuesById=$valsById }
+    if($isPO){ $rowOut.previousOnly=$true }
     # OMITTED, never null: an absent key means "this document predates row keys", which is different
     # from "this row has no key".
     if($r.PSObject.Properties['rowKey'] -and $r.rowKey){ $rowOut.rowKey=[string]$r.rowKey; $sawRowKey=$true }
@@ -604,8 +676,22 @@ function Get-Breakdown($w, $cap, $mustLabels){
   }
   # Derived from the EMITTED rows, not from meta.schemaVersion: Get-Breakdown never receives the
   # document, and under -DefineOnly (how every unit test calls it) no $doc exists to read.
-  $out=[ordered]@{ widgetId=$w.id; dimensions=$wdims; metricNames=@($mets|ForEach-Object{ Metric-Label $_ }); metricIds=@($mets|ForEach-Object{[string]$_.id}); rowCount=$detail.Count; shown=$rows.Count; rowKeyBasis=$(if($sawRowKey){'extractor'}else{'absent'}); valuesByIdScope=$(if(@($mets).Count -gt 0){'collisions-and-blank-names'}else{'none'}); rows=$rows }
-  if($detail.Count -gt $rows.Count){ $out.note="showing top $($rows.Count) of $($detail.Count) rows" }
+  # EXTR-aPrevPass-1: rowCount and shown count CURRENT rows only (shown == rowCount still means "every
+  # current row is here"); previous-only rows are counted apart, so rows[] holds shown +
+  # previousOnlyShown entries. A consumer that needs rows.Count == rowCount refuses such a widget.
+  # Both counts are emitted ONLY when the widget has previous-only rows (beside `shown`), so every other
+  # breakdown keeps its pinned key order.
+  $nPO=@($detail | Where-Object { Test-PreviousOnlyRow $_ }).Count
+  $nCur=$detail.Count-$nPO
+  $nPOShown=@($rows | Where-Object { $_.Contains('previousOnly') }).Count
+  $nShown=$rows.Count-$nPOShown
+  $out=[ordered]@{ widgetId=$w.id; dimensions=$wdims; metricNames=@($mets|ForEach-Object{ Metric-Label $_ }); metricIds=@($mets|ForEach-Object{[string]$_.id}); rowCount=$nCur; shown=$nShown; rowKeyBasis=$(if($sawRowKey){'extractor'}else{'absent'}); valuesByIdScope=$(if(@($mets).Count -gt 0){'collisions-and-blank-names'}else{'none'}); rows=$rows }
+  if($nCur -gt $nShown){ $out.note="showing top $nShown of $nCur rows" }
+  if($nPO -gt 0){
+    $out.Insert(6,'previousOnlyRows',$nPO); $out.Insert(7,'previousOnlyShown',$nPOShown)
+    $poNote="$nPOShown of $nPO row(s) that exist only in the previous period shown (previousOnly: no current value, no delta)"
+    $out.note=$(if($out.Contains('note')){ $out.note + '; ' + $poNote } else { $poNote })
+  }
   return $out
 }
 
@@ -1074,6 +1160,73 @@ function Reduce-MatrixCell($group,$periods,$coverageBasis){
   }
   return $out
 }
+# ---- comparison caveats (pure, -DefineOnly testable) ----
+# A meta.periodResolved date: 'yyyy-MM-dd' parsed with InvariantCulture (a DateTime is accepted as-is).
+function ConvertTo-PeriodDate($v){
+  if($null -eq $v){ return $null }
+  if($v -is [datetime]){ return $v.Date }
+  try { return [datetime]::ParseExact([string]$v,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture).Date } catch { return $null }
+}
+# Is the previous window immediately before the current one (previous.end + 1 day == current.start)?
+function Test-AdjacentWindows($pr){
+  if($null -eq $pr -or $null -eq $pr.current -or $null -eq $pr.previous){ return $false }
+  $cs = ConvertTo-PeriodDate $pr.current.start; $pe = ConvertTo-PeriodDate $pr.previous.end
+  if($null -eq $cs -or $null -eq $pe){ return $false }
+  return ($pe.AddDays(1) -eq $cs)
+}
+# The unit a resolved current window spans, for the "adjacent X-over-X" wording on a STATIC primary.
+function Get-WindowUnit($pr){
+  $s = ConvertTo-PeriodDate $pr.current.start; $e = ConvertTo-PeriodDate $pr.current.end
+  if($null -eq $s -or $null -eq $e){ return 'period' }
+  if($s.Day -eq 1 -and $e -eq $s.AddMonths(1).AddDays(-1)){ return 'month' }
+  # A whole year (calendar or rolling: start + 1 year - 1 day). Year-over-year already compares the same
+  # season, so Get-ComparisonCaveats emits no seasonality caveat for it.
+  if($e -eq $s.AddYears(1).AddDays(-1)){ return 'year' }
+  if($s.Day -eq 1 -and (@(1,4,7,10) -contains $s.Month) -and $e -eq $s.AddMonths(3).AddDays(-1)){ return 'quarter' }
+  if((($e - $s).Days + 1) -eq 7){ return 'week' }
+  return 'period'
+}
+function Get-DayCountText([int]$n){ if($n -eq 1){ return '1 day' }; return ([string]$n + ' days') }
+# meta.comparisonCaveats. Every entry must be anchored in the report (<!-- caveat:<id> -->, checked by
+# the closer), so this emits ONLY these two ids:
+#  - seasonality: the comparison is adjacent. Fires on a RELATIVE quarter/month/week primary (as
+#    before) or when meta.periodResolved proves an adjacent previous window (so a STATIC monthly report
+#    gets it too). At most once. Never for a whole-year window (year-over-year is seasonally matched).
+#  - calendar-length: the two resolved windows have different day counts (e.g. Nov 30 vs Oct 31 on the
+#    previous-calendar-month basis). Totals scale with days; rates do not. Never on an untrusted basis.
+# Both need a comparison in the report ($hasCmp): a caveat on a comparison that is not shown would force
+# the writer to anchor a note about nothing.
+function Get-ComparisonCaveats($hasCmp,$dateRange,$periodResolved,$compareBasis,$periodLabel){
+  # Returned UNWRAPPED (callers collect with @(...)): ordered dicts are not enumerated by the pipeline,
+  # and a unary-comma return would nest the list inside a one-element array.
+  $out = New-Object System.Collections.ArrayList
+  if(-not $hasCmp){ return }
+  $meas = $null
+  try { if($dateRange -and $dateRange.primary){ $meas = [string]$dateRange.primary.measure } } catch { $meas = $null }
+  $unit = $null
+  if($meas -in 'quarter','month','week'){ $unit = $meas }
+  elseif(Test-AdjacentWindows $periodResolved){ $unit = Get-WindowUnit $periodResolved }
+  # A year against the year before covers every season on both sides: telling the reader to
+  # "validate against the same period a year earlier" would ask for the comparison already shown.
+  if($unit -and $unit -ne 'year'){
+    # {id,text}: the id is a stable anchor the report echoes (<!-- caveat:seasonality -->) and the
+    # closer greps, so the surfacing check is not a brittle keyword match on free text.
+    [void]$out.Add([ordered]@{ id='seasonality'; text="Comparison is $periodLabel, an adjacent $unit-over-$unit. Adjacent-period comparisons can reflect seasonality (e.g. Q1 tax season, Q4 holidays), not just performance - validate against the same period a year earlier before attributing changes to the campaigns." })
+  }
+  if([string]$compareBasis -ne 'untrusted' -and $periodResolved -and $periodResolved.current -and $periodResolved.previous){
+    $cl = $null; $pl = $null
+    try { if($null -ne $periodResolved.currentLengthDays){ $cl = [int]$periodResolved.currentLengthDays } elseif($null -ne $periodResolved.lengthDays){ $cl = [int]$periodResolved.lengthDays } } catch { $cl = $null }
+    try { if($null -ne $periodResolved.previousLengthDays){ $pl = [int]$periodResolved.previousLengthDays } } catch { $pl = $null }
+    if($null -ne $cl -and $null -ne $pl -and $cl -gt 0 -and $pl -gt 0 -and $cl -ne $pl){
+      $diff = [math]::Abs($cl - $pl)
+      $rel = $(if($cl -lt $pl){ 'fewer' } else { 'more' })
+      $cur = ([string]$periodResolved.current.start + ' to ' + [string]$periodResolved.current.end)
+      $prv = ([string]$periodResolved.previous.start + ' to ' + [string]$periodResolved.previous.end)
+      [void]$out.Add([ordered]@{ id='calendar-length'; text=("The two windows have different lengths: the current window, " + $cur + ", has " + (Get-DayCountText $cl) + ", and the previous window, " + $prv + ", has " + (Get-DayCountText $pl) + ", so the current window has " + (Get-DayCountText $diff) + " " + $rel + ". Totals such as impressions, clicks, cost and conversions move with the number of days, so part of any change in a total comes from that difference in days. Rates such as click-through rate, cost per click and conversion rate do not depend on the number of days.") })
+    }
+  }
+  return $out
+}
 if($DefineOnly){ return }   # dot-source stops here
 
 # ============================ run ============================
@@ -1100,7 +1253,8 @@ if($dataWidgets.Count -eq 0){ throw "no data widgets to analyze (all text/empty)
 # All three read these same records, so a later pass never sees an unstamped metric.
 foreach($rw in $dataWidgets){ Resolve-CellKeys $rw }
 
-# U3: collect client-supplied CONTEXT annotations (text widgets that are real notes, not layout headers)
+# U3: collect annotations - the account owner's internal notes for the analyst, never shown to the client
+# (text widgets that are real notes, not layout headers)
 # + optional -NotesFile. Verbatim, non-causal; each gets a stable aid the report anchors (<!-- annotation:aid -->)
 # so the closer scopes its numbers to the quoting line only. Credential-in-note is caught by Assert-NoCredential.
 $knownNames = @()
@@ -1496,15 +1650,11 @@ $findings.wins=@($wins); $findings.losses=@($losses); $findings.anomalies=@($ano
 # seasonality caveat: adjacent-period comparisons (QoQ/MoM/WoW) can reflect seasonality, not performance.
 # Can't detect from one period, so flag the possibility deterministically (spec 13.3).
 $hasCmp=[bool](@($platforms.Values|Where-Object{$_.hasComparison}).Count)
-$caveats=@()
-if($hasCmp -and ($doc.report.dateRange.primary.measure -in 'quarter','month','week')){
-  # {id,text}: the id is a stable anchor the report echoes (<!-- caveat:seasonality -->) and the
-  # closer greps, so the surfacing check is not a brittle keyword match on free text.
-  $caveats += [ordered]@{ id='seasonality'; text="Comparison is $($periods.label), an adjacent $($doc.report.dateRange.primary.measure)-over-$($doc.report.dateRange.primary.measure). Adjacent-period comparisons can reflect seasonality (e.g. Q1 tax season, Q4 holidays), not just performance - validate against the same period a year earlier before attributing changes to the campaigns." }
-}
+# Built by Get-ComparisonCaveats (seasonality + calendar-length; see there).
+$caveats=@(Get-ComparisonCaveats $hasCmp $doc.report.dateRange $doc.meta.periodResolved $doc.meta.compareBasis $periods.label)
 $facts=[ordered]@{
   meta=[ordered]@{
-    tool='Analyze-SwydoReport.ps1'; factsVersion=4; canonicalVersion=4; matrixVersion=2; computedFrom=$doc.meta.tool
+    tool='Analyze-SwydoReport.ps1'; factsVersion=5; canonicalVersion=4; matrixVersion=2; computedFrom=$doc.meta.tool
     reportName=$doc.report.name; clientId=$doc.meta.clientId; client=$doc.report.client; extractedAt=$doc.meta.extractedAt
     providerInventory=@($doc.meta.providerInventory); providerFilter=@($doc.meta.providerFilter); annotations=@($annotations)
     currentPeriod=$periods.current; previousPeriod=$periods.previous; periodLabel=$periods.label; periodConfidence=$periods.confidence; period=$periodMeta
@@ -1516,6 +1666,9 @@ $facts=[ordered]@{
     # partial pull. Absent upstream key reads as complete (pre-change extractions stay publishable).
     extractionComplete=($doc.meta.extractionComplete -ne $false)
     incompleteWidgets=@(@($doc.meta.incompleteWidgets) | ForEach-Object { [string]$_.id } | Where-Object { $_ })
+    # EXTR-aPrevPass-1: did the extractor pull the previous window on its own? 'absent' = an older
+    # extraction that could not see rows existing only in the previous period.
+    previousPass=$(if($doc.meta.PSObject.Properties['previousPass'] -and $doc.meta.previousPass){ [ordered]@{ state=[string]$doc.meta.previousPass.state; rowsAdded=[int]$doc.meta.previousPass.rowsAdded; widgetsWithMismatch=@(@($doc.meta.previousPass.widgetsWithMismatch) | Where-Object { $_ } | ForEach-Object { [string]$_ }); widgetsNotChecked=@(@($doc.meta.previousPass.widgetsNotChecked) | Where-Object { $_ } | ForEach-Object { [string]$_ }) } } else { [ordered]@{ state='absent' } })
   }
   platforms=@($platforms.Values)
   findings=$findings

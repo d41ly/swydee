@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Organize scraped Swydo report data by client + date, and manage retention (age-based cleanup).
 .DESCRIPTION
@@ -54,7 +54,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Canonical Swydo share-key pattern (matches Analyze / Test-ReportNumbers; key alphabet broadened to _-).
-$script:CredRx   = '(?i)swy\.do/shares/[A-Za-z0-9_-]+|/g/[A-Za-z0-9_-]+/reports/'   # /g/ key can be short - extractor captures [^/]+
+# ORCH-aPrevPass-1: tolerant of a port, doubled or dot segments and JSON-escaped slashes
+# (swy.do:443/shares/K, swy.do//shares/K, swy.do/./shares/K, swy.do\/shares\/K all still open a share).
+$script:CredRx   = '(?i)swy\.do(:[0-9]+)?[\\/.]*shares[\\/]+[A-Za-z0-9_-]+|/g/[A-Za-z0-9_-]+/reports/'   # /g/ key can be short - extractor captures [^/]+
 $script:StampRx  = '^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$'
 $script:Sentinel = '.swydee-archive'
 

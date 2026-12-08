@@ -1,0 +1,180 @@
+# Offline unit + end-to-end tests for Manage-SwydoContext.ps1 (the context trail and its backfill gate).
+# PS 5.1. Run: powershell -File tests\Test-Context.ps1
+# EAP=Stop is load-bearing: a dot-source that silently fails must not report "0 failed" and exit 0.
+$ErrorActionPreference = 'Stop'
+$script:Tool = "$PSScriptRoot\..\skill\scripts\Manage-SwydoContext.ps1"
+. $script:Tool -DefineOnly
+
+$script:pass = 0; $script:fail = 0
+function Ok($cond,$name){ if($cond){ $script:pass++ } else { $script:fail++; Write-Host "FAIL: $name" } }
+function PeriodOf($t,$isName){ $r=Get-PeriodFromText $t $isName; if($r){ return $r.period } else { return $null } }
+
+# ---------- entry validation ----------
+Ok (@(Test-TrailEntry ([pscustomobject]@{ period='2026-Q3'; kind='final-sent' })).Count -eq 0) 'valid quarter entry'
+Ok (@(Test-TrailEntry ([pscustomobject]@{ period='2026-13'; kind='report' })).Count -gt 0) 'month 13 rejected'
+Ok (@(Test-TrailEntry ([pscustomobject]@{ period='2026-10'; kind='draft' })).Count -gt 0) 'unknown kind rejected'
+Ok (@(Test-TrailEntry ([pscustomobject]@{ period='2026-10'; kind='report'; followUps=@([pscustomobject]@{ ref='2026-Q3#R2'; status='done' }) })).Count -eq 0) 'quarter follow-up ref accepted'
+
+# ---------- chronological sort: a quarter sits just after its last month, before the next month ----------
+$sorted=@(Get-SortedEntries @(
+  [pscustomobject]@{ period='2026-09'; kind='final-sent' }, [pscustomobject]@{ period='2026-11'; kind='note' },
+  [pscustomobject]@{ period='2026-Q3'; kind='final-sent' }, [pscustomobject]@{ period='2026-10'; kind='final-sent' },
+  [pscustomobject]@{ period='2026-11'; kind='report' }) | ForEach-Object { "$($_.period)/$($_.kind)" })
+Ok (($sorted -join ',') -eq '2026-11/report,2026-11/note,2026-10/final-sent,2026-Q3/final-sent,2026-09/final-sent') "sort order (got $($sorted -join ','))"
+
+# ---------- open-recommendation rollup ----------
+$ents=@(
+  [pscustomobject]@{ period='2026-07'; kind='final-sent'; recommendations=@([pscustomobject]@{ id='R1'; text='a' },[pscustomobject]@{ id='R2'; text='b' },[pscustomobject]@{ id='R3'; text='c' }) },
+  [pscustomobject]@{ period='2026-07'; kind='report'; recommendations=@([pscustomobject]@{ id='R9'; text='draft only' }) },
+  [pscustomobject]@{ period='2026-08'; kind='final-sent'; recommendations=@(); followUps=@([pscustomobject]@{ ref='2026-07#R1'; status='done' },[pscustomobject]@{ ref='2026-07#R2'; status='superseded' },[pscustomobject]@{ ref='2026-07#R3'; status='partly' }) })
+$open=@(Get-OpenRecommendations $ents | ForEach-Object { $_.ref })
+Ok (($open -join ',') -eq '2026-07#R3') "rollup keeps only partly-done R3, ignores the outranked report entry (got $($open -join ','))"
+
+# ---------- dating a report from its file name / opening lines ----------
+Ok ((PeriodOf 'Rentex Q3 2026 Google Ads Report_2026-07-01_2026-09-30.pdf' $true) -eq '2026-Q3') 'named quarter'
+Ok ((PeriodOf '2026-Q3-paid-media-report.md' $true) -eq '2026-Q3') 'YYYY-Qn prefix'
+Ok ((PeriodOf 'Report_Q3_2026_final.pdf' $true) -eq '2026-Q3') 'underscore-separated quarter'
+Ok ((PeriodOf 'Report_October_2026_final.pdf' $true) -eq '2026-10') 'underscore-separated month'
+Ok ((PeriodOf '2026-09-google-ads-report.md' $true) -eq '2026-09') 'YYYY-MM prefix'
+Ok ($null -eq (PeriodOf '2026-10-07-rentex-google-ads-report.md' $true)) 'a delivery date is not a period'
+Ok ((PeriodOf 'Report_2026-08-01_2026-08-31.pdf' $true) -eq '2026-08') 'calendar-month range'
+Ok ((PeriodOf 'Report_2026-04-01_2026-06-30.pdf' $true) -eq '2026-Q2') 'calendar-quarter range'
+Ok ($null -eq (PeriodOf 'Report_2026-08-03_2026-09-01.pdf' $true)) 'rolling 30-day range is undated'
+Ok ($null -eq (PeriodOf 'Mayfield_2026.pdf' $true)) 'month name inside a word is not a month'
+$r=Get-PeriodFromText 'Rentex October 2026 Google Ads Report_2026-09-01_2026-09-30-1.pdf' $true
+Ok ($r.period -eq '2026-10' -and $r.conflict) 'named month outranks a stale range and flags the conflict'
+Ok ((PeriodOf "# Rentex: Google Ads quarterly review, Q3 2026`nJuly was" $false) -eq '2026-Q3') 'quarter in a title outranks a month in the body'
+
+# ---------- gate verdicts (pure) ----------
+$v=Get-GateVerdict @() @{} @{} 6
+Ok ($v.pass -and @($v.rows).Count -eq 0) 'nothing exists -> PASS (nothing to backfill from)'
+$v=Get-GateVerdict @() @{} @{ '2026-11'=@('run\r.md') } 6
+Ok ((-not $v.pass) -and $v.rows[0].status -eq 'MISSING') 'archive only, no delivered reports, no trail -> MISSING'
+$v=Get-GateVerdict @() @{ '2026-10'=@('oct.pdf') } @{ '2026-11'=@('run\r.md') } 6
+Ok ((-not $v.pass) -and (@($v.rows | Where-Object { $_.period -eq '2026-11' })[0].status -eq 'optional')) 'archive-only period is optional when delivered reports exist'
+$v=Get-GateVerdict @([pscustomobject]@{ period='2026-11'; kind='report' }) @{ '2026-11'=@('nov.pdf') } @{} 6
+Ok ((-not $v.pass) -and $v.rows[0].status -eq 'NEEDS-FINAL-SENT') 'delivered report with only a swydee entry -> NEEDS-FINAL-SENT'
+$v=Get-GateVerdict @([pscustomobject]@{ period='2026-11'; kind='note' }) @{ '2026-11'=@('nov.pdf') } @{} 6
+Ok ((-not $v.pass) -and $v.rows[0].status -eq 'MISSING') 'a note does not cover a period'
+$v=Get-GateVerdict @([pscustomobject]@{ period='2026-11'; kind='final-sent' }) @{ '2026-11'=@('nov.pdf'); '2026-01'=@('jan.pdf') } @{} 1
+Ok ($v.pass -and (@($v.rows | Where-Object { $_.period -eq '2026-01' })[0].status -eq 'older')) 'outside the window is older, not blocking'
+
+# ---------- end to end: exit codes, -Add remembers -ReportsDir, gate turns green ----------
+$tmp=Join-Path ([IO.Path]::GetTempPath()) ('swydee-ctx-test-' + [guid]::NewGuid().ToString('N'))
+$arch=Join-Path $tmp 'archive'; $rep=Join-Path $tmp 'reports'
+New-Item -ItemType Directory -Force -Path $arch,$rep | Out-Null
+try {
+  & powershell -NoProfile -File $script:Tool -Gate -Client 'Acme Test' -ArchiveRoot $arch -ReportsDir $rep | Out-Null
+  Ok ($LASTEXITCODE -eq 0) "empty client passes (exit $LASTEXITCODE)"
+  [IO.File]::WriteAllText((Join-Path $rep 'Acme October 2026 Report.pdf'),'x')
+  [IO.File]::WriteAllText((Join-Path $rep 'Acme October 2026 Report.internal.md'),'x')
+  $out=(& powershell -NoProfile -File $script:Tool -Gate -Client 'Acme Test' -ArchiveRoot $arch -ReportsDir $rep) -join "`n"
+  Ok ($LASTEXITCODE -eq 3) "delivered report with no trail blocks (exit $LASTEXITCODE)"
+  Ok ($out -match '2026-10\s+MISSING' -and $out -notmatch 'internal') 'gate lists the period and skips internal copies'
+  $ef=Join-Path $tmp 'e.json'
+  [IO.File]::WriteAllText($ef,'{"period":"2026-10","kind":"final-sent","source":"Acme October 2026 Report.pdf","summary":"s","recommendations":[{"id":"R1","text":"t","status":"open"}]}')
+  & powershell -NoProfile -File $script:Tool -Add -Client 'Acme Test' -ArchiveRoot $arch -EntryFile $ef -ReportsDir $rep | Out-Null
+  Ok ($LASTEXITCODE -eq 0) 'add succeeds'
+  $out=(& powershell -NoProfile -File $script:Tool -Gate -Client 'Acme Test' -ArchiveRoot $arch) -join "`n"
+  Ok ($LASTEXITCODE -eq 0) "gate passes after backfill, using the remembered folder (exit $LASTEXITCODE)"
+  Ok ($out -match 'remembered in the trail') 'reports folder came from the trail'
+} finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ======== review fold-in (2026-12-08-review-aPrevPass-1) ========
+function New-TEnt($h){ return [pscustomobject]$h }
+function New-TRec($id,$t){ return (New-TEnt @{ id=$id; text=$t }) }
+function New-TFu($ref,$st){ return (New-TEnt @{ ref=$ref; status=$st }) }
+$H=[char]35   # '#', kept out of string literals for the source-hygiene scanner
+
+# ---------- validation: ids a follow-up can name, notes without recommendations ----------
+foreach($bad in @('Rec1','r1','1','R1a','A')){ Ok (@(Test-TrailEntry (New-TEnt @{ period='2026-10'; kind='report'; recommendations=@((New-TRec $bad 't')) })).Count -gt 0) "recommendation id '$bad' rejected" }
+Ok (@(Test-TrailEntry (New-TEnt @{ period='2026-10'; kind='report'; recommendations=@((New-TRec 'R1' 'a'),(New-TRec 'R1' 'b')) })).Count -gt 0) 'duplicate recommendation id rejected'
+Ok (@(Test-TrailEntry (New-TEnt @{ period='2026-10'; kind='note'; recommendations=@((New-TRec 'R1' 'a')) })).Count -gt 0) 'a note carrying recommendations is rejected'
+Ok (@(Test-TrailEntry (New-TEnt @{ period='2026-11'; kind='report'; followUps=@((New-TFu "2026-10$($H)D1" 'done')) })).Count -eq 0) 'data-issue follow-up ref accepted'
+Ok (@(Test-TrailEntry (New-TEnt @{ period='2026-10'; kind='report'; dataIssues=@((New-TEnt @{ id='X1'; text='t' })) })).Count -gt 0) 'data issue id must be D<n>'
+Ok (@(Test-TrailEntry (New-TEnt @{ period='2026-10'; kind='report'; sourceFiles=@('reports\x.pdf') })).Count -gt 0) 'sourceFiles must be bare file names'
+
+# ---------- rollup: newest follow-up wins, best-ranked entry wins within a period ----------
+$base=New-TEnt @{ period='2026-10'; kind='final-sent'; recommendations=@((New-TRec 'R1' 'a')) }
+$open=@(Get-OpenRecommendations @($base,(New-TEnt @{ period='2026-11'; kind='report'; followUps=@((New-TFu "2026-10$($H)R1" 'done')) }),(New-TEnt @{ period='2026-11'; kind='final-sent'; followUps=@((New-TFu "2026-10$($H)R1" 'not-done')) })))
+Ok ($open.Count -eq 1) "the analyst's final-sent outranks swydee's draft for the same period (open=$($open.Count))"
+$open=@(Get-OpenRecommendations @($base,(New-TEnt @{ period='2026-11'; kind='final-sent'; followUps=@((New-TFu "2026-10$($H)R1" 'done')) }),(New-TEnt @{ period='2026-12'; kind='final-sent'; followUps=@((New-TFu "2026-10$($H)R1" 'not-done')) })))
+Ok ($open.Count -eq 1) 'a later not-done re-opens an earlier done'
+$iss=@(Get-OpenDataIssues @((New-TEnt @{ period='2026-10'; kind='report'; dataIssues=@((New-TEnt @{ text='outage'; status='open' })) }),(New-TEnt @{ period='2026-10'; kind='final-sent'; dataIssues=@((New-TEnt @{ text='outage'; status='resolved' })) })))
+Ok ($iss.Count -eq 0) "same-period final-sent decides a data issue's status (got $($iss.Count))"
+$iss=@(Get-OpenDataIssues @((New-TEnt @{ period='2026-10'; kind='final-sent'; dataIssues=@((New-TEnt @{ id='D1'; text='outage'; status='open' })) }),(New-TEnt @{ period='2026-11'; kind='report'; followUps=@((New-TFu "2026-10$($H)D1" 'done')) })))
+Ok ($iss.Count -eq 0) 'a later follow-up closes an earlier data issue by id'
+$iss=@(Get-OpenDataIssues @((New-TEnt @{ period='2026-11'; kind='report'; dataIssues=@((New-TEnt @{ text='a' })) }),(New-TEnt @{ period='2026-11'; kind='note'; dataIssues=@((New-TEnt @{ text='b' })) })))
+Ok ($iss.Count -eq 2) 'note issues are listed beside the report entry issues'
+$mg=Merge-NoteEntry (New-TEnt @{ period='2026-11'; kind='note'; source='s1'; accountFacts=@((New-TEnt @{ text='f1' })) }) (New-TEnt @{ period='2026-11'; kind='note'; source='s2'; accountFacts=@((New-TEnt @{ text='f1' }),(New-TEnt @{ text='f2' })) })
+Ok (@($mg.accountFacts).Count -eq 2 -and $mg.source -eq 's1; s2') 'a second note merges into the first, de-duplicated'
+
+# ---------- dating: the title first, case-sensitive month-only fallback ----------
+$tp=Join-Path ([IO.Path]::GetTempPath()) ('swydee-ctx-date-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path $tp | Out-Null
+try {
+  $f1=Join-Path $tp '2026-12-02-acme-google-ads-report.md'; [IO.File]::WriteAllText($f1, ($H + " Acme: what may change in paid search`n`nBody."))
+  $r=Get-FilePeriod (Get-Item -LiteralPath $f1); Ok (-not $r -or $r.period -ne '2026-05') "the verb 'may' in a title is not May (got $(if($r){$r.period}else{'undated'}))"
+  $f2=Join-Path $tp 'acme-review.md'; [IO.File]::WriteAllText($f2, ($H + " Rentex: Google Ads review, November 2026`n`nWe are on track for the Q4 2026 target."))
+  $r=Get-FilePeriod (Get-Item -LiteralPath $f2); Ok ($r -and $r.period -eq '2026-11') "the title's month outranks a quarter in the body (got $(if($r){$r.period}))"
+  $f3=Join-Path $tp '2026-11-11-22-02-43-acme-report.md'; [IO.File]::WriteAllText($f3, ($H + " Acme - October performance review`n`nText."))
+  $r=Get-FilePeriod (Get-Item -LiteralPath $f3); Ok ($r -and $r.period -eq '2026-10' -and $r.conflict) 'month-only title takes the year from the delivery date and is flagged'
+} finally { Remove-Item -LiteralPath $tp -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ---------- verdict: undelivered archive runs never push a delivered period out of the window ----------
+$arc=@{}; foreach($m in 6..11){ $arc[('2026-{0:00}' -f $m)]=@('run\r.md') }
+$v=Get-GateVerdict @() @{ '2026-05'=@('Acme May 2026.pdf') } $arc 6
+Ok ((-not $v.pass) -and (@($v.rows | Where-Object { $_.period -eq '2026-05' })[0].status -eq 'MISSING')) 'a delivered period is required even behind six archive-only periods'
+
+# ---------- credential pattern variants ----------
+foreach($u in @('https://swy.do/shares/KEY123','https://swy.do:443/shares/KEY123','https://swy.do//shares/KEY123','https://swy.do/./shares/KEY123','swy.do\/shares\/KEY123')){
+  $threw=$false; try { Assert-NoCredential "x $u y" } catch { $threw=$true }; Ok $threw "credential pattern catches $u" }
+
+# ---------- end to end: the gate's blocking reasons, read-only modes, merge/replace ----------
+$tmp=Join-Path ([IO.Path]::GetTempPath()) ('swydee-ctx-test2-' + [guid]::NewGuid().ToString('N'))
+$arch=Join-Path $tmp 'archive'; $rep=Join-Path $tmp 'reports'; $cwd=Join-Path $tmp 'cwd'
+New-Item -ItemType Directory -Force -Path $arch,$rep,$cwd | Out-Null
+$oldCwd=[Environment]::CurrentDirectory; [Environment]::CurrentDirectory=$cwd   # child processes start here, with no .\reports
+function Ctx { $ErrorActionPreference='Continue'; $o=(& powershell -NoProfile -File $script:Tool @args 2>&1) -join "`n"; return @{ out=$o; code=$LASTEXITCODE } }
+try {
+  $g=Ctx -Gate -Client 'Acme Test' -ArchiveRoot $arch
+  Ok ($g.code -eq 3 -and $g.out -match 'no delivered-reports folder') "no reports folder blocks (exit $($g.code))"
+  $g=Ctx -Gate -Client 'Acme Test' -ArchiveRoot $arch -NoReportsDir
+  Ok ($g.code -eq 0) "-NoReportsDir lets the archive alone decide (exit $($g.code))"
+  $ghost=Join-Path $tmp 'never-created'
+  $g=Ctx -Gate -Client 'Acme Test' -ArchiveRoot $ghost -NoReportsDir
+  Ok (-not (Test-Path -LiteralPath $ghost)) '-Gate does not create the archive root'
+  $g=Ctx -Add -ClientId 'zzz999' -ArchiveRoot $arch -EntryFile (Join-Path $tmp 'none.json')
+  Ok ($g.code -eq 2 -and $g.out -match 'not in the archive registry') "an unregistered -ClientId without a name is refused (exit $($g.code))"
+  [IO.File]::WriteAllText((Join-Path $rep 'Acme_final_report.pdf'),'x')
+  $g=Ctx -Gate -Client 'Acme Test' -ArchiveRoot $arch -ReportsDir $rep
+  Ok ($g.code -eq 3 -and $g.out -match 'could not be dated') "an undated delivered file blocks (exit $($g.code))"
+  $ef=Join-Path $tmp 'n.json'
+  [IO.File]::WriteAllText($ef,'{"period":"2026-11","kind":"note","source":"user","accountFacts":[{"text":"f1"}],"sourceFiles":["Acme_final_report.pdf"]}')
+  $g=Ctx -Add -Client 'Acme Test' -ArchiveRoot $arch -EntryFile $ef -ReportsDir $rep
+  Ok ($g.code -eq 0) 'note naming the undated file is added'
+  $g=Ctx -Gate -Client 'Acme Test' -ArchiveRoot $arch
+  Ok ($g.code -eq 0) "a file named in sourceFiles is accounted for (exit $($g.code))"
+  [IO.File]::WriteAllText($ef,'{"period":"2026-11","kind":"note","source":"user later","accountFacts":[{"text":"f2"}]}')
+  $null=Ctx -Add -Client 'Acme Test' -ArchiveRoot $arch -EntryFile $ef
+  $slug=Get-ClientSlug (Normalize-ClientName 'Acme Test'); $tf=Join-Path (Join-Path $arch $slug) 'context-trail.json'
+  $tj=[IO.File]::ReadAllText($tf) | ConvertFrom-Json; $note=@($tj.entries | Where-Object { $_.kind -eq 'note' })
+  Ok ($note.Count -eq 1 -and @($note[0].accountFacts).Count -eq 2) 'a second note for the period merges'
+  Ok (Test-Path -LiteralPath "$tf.bak") 'the previous trail is kept as .bak'
+  [IO.File]::WriteAllText($ef,'{"period":"2026-10","kind":"final-sent","source":"Acme October 2026 Report.pdf","recommendations":[{"id":"R1","text":"raise budget"}],"dataIssues":[{"id":"D1","text":"outage"}]}')
+  $null=Ctx -Add -Client 'Acme Test' -ArchiveRoot $arch -EntryFile $ef
+  $g=Ctx -Show -Client 'Acme Test' -ArchiveRoot $arch
+  Ok ($g.code -eq 0 -and $g.out -match ('2026-10' + $H + 'R1') -and $g.out -match ('2026-10' + $H + 'D1')) '-Show lists the open recommendation and data issue'
+  $nf=Join-Path $tmp 'notes.txt'
+  $g=Ctx -ExportNotes -Client 'Acme Test' -ArchiveRoot $arch -OutFile $nf
+  Ok ($g.code -eq 0 -and ([IO.File]::ReadAllText($nf) -match 'raise budget')) '-ExportNotes writes the briefing'
+  $sd=Join-Path (Join-Path $arch $slug) '2026-12-01-10-00-00'; New-Item -ItemType Directory -Force -Path $sd | Out-Null
+  [IO.File]::WriteAllText((Join-Path $sd 'manifest.json'),'{"periodLabel":"2026-09-01..2026-09-30 vs 2026-08-01..2026-08-31","files":[{"name":"r.md","role":"report"}]}')
+  $g=Ctx -Gate -Client 'Acme Test' -ArchiveRoot $arch
+  Ok ($g.out -match '2026-09\s+MISSING' -and $g.out -match 'archived swydee run') 'archived runs are discovered from their manifests (required: nothing dated was delivered)'
+  $raw=[IO.File]::ReadAllText($tf); [IO.File]::WriteAllText($tf, $raw.Replace('"source":  "user','"source":  "https://swy.do:443/shares/KEY123 user'))
+  $g=Ctx -List -Client 'Acme Test' -ArchiveRoot $arch
+  Ok ($g.code -ne 0 -and $g.out -notmatch 'KEY123') "-List refuses a trail carrying a share link (exit $($g.code))"
+} finally { [Environment]::CurrentDirectory=$oldCwd; Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+Write-Host "Test-Context: $script:pass passed, $script:fail failed"
+if($script:fail -gt 0){ exit 1 }

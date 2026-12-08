@@ -210,18 +210,17 @@ $rCmp = Invoke-Closer ($reportOk -replace 'leads were 432','leads grew to 432') 
 Ok (HasT $rCmp 'comparison-without-data') 'comparison verb on no-comparison FB metric -> flagged'
 Ok (-not (HasT $rOk 'comparison-without-data')) 'comparison on Google (has data) -> not flagged'
 
-# U3: client-supplied annotation numbers trace ONLY on a line echoing the annotation anchor, and never
-# satisfy a comparison claim (hasComparison=false). reportOk itself has no annotation anchors, so $rOk stays clean.
-$rAnnOk = Invoke-Closer ($reportOk + "`n## Context (unverified, client-supplied)`nCreatives were refreshed; that push logged 12,345 impressions. <!-- annotation:ANN#1 -->`n") $factsObj
+# U3: owner-annotation numbers trace ONLY on a line echoing the annotation anchor, and never satisfy a
+# comparison claim (hasComparison=false). Notes are internal and never quoted, so a comparative verb beside
+# a note figure would read as a measured claim. reportOk itself has no annotation anchors, so $rOk stays clean.
+$rAnnOk = Invoke-Closer ($reportOk + "`n## Data notes`nCreatives were refreshed; that push logged 12,345 impressions. <!-- annotation:ANN#1 -->`n") $factsObj
 Ok (-not (HasT $rAnnOk 'untraceable-number')) 'annotation 12,345 traces on its annotation-anchored line'
-$rAnnNo = Invoke-Closer ($reportOk + "`n## Context`nThat push logged 12,345 impressions.`n") $factsObj
+$rAnnNo = Invoke-Closer ($reportOk + "`n## Data notes`nThat push logged 12,345 impressions.`n") $factsObj
 Ok (HasT $rAnnNo 'untraceable-number') 'annotation 12,345 WITHOUT the anchor -> untraceable (no fabrication haystack)'
-# a comparative verb is fine when the number is a VERBATIM quote of the note (the client's words, not the
-# tool's claim) -- it must trace AND not be flagged. Fabrication is still caught by tracing (below).
-$rAnnCmp = Invoke-Closer ($reportOk + "`n## Context (unverified)`nImpressions grew to 12,345 that day. <!-- annotation:ANN#1 -->`n") $factsObj
-Ok (-not (HasT $rAnnCmp 'comparison-without-data')) 'verbatim comparative quote of a note -> NOT flagged'
-Ok (-not (HasT $rAnnCmp 'untraceable-number')) 'the quoted 12,345 still traces on its anchor'
-$rAnnFab = Invoke-Closer ($reportOk + "`n## Context (unverified)`nImpressions grew to 99,999 that day. <!-- annotation:ANN#1 -->`n") $factsObj
+$rAnnCmp = Invoke-Closer ($reportOk + "`n## Data notes`nImpressions grew to 12,345 that day. <!-- annotation:ANN#1 -->`n") $factsObj
+Ok (HasT $rAnnCmp 'comparison-without-data') 'comparative verb beside a note figure -> flagged (a note cannot back a comparison)'
+Ok (-not (HasT $rAnnCmp 'untraceable-number')) 'the note figure 12,345 still traces on its anchor'
+$rAnnFab = Invoke-Closer ($reportOk + "`n## Data notes`nImpressions grew to 99,999 that day. <!-- annotation:ANN#1 -->`n") $factsObj
 Ok (HasT $rAnnFab 'untraceable-number') 'a fabricated 99,999 NOT in the note -> untraceable (tracing still guards)'
 
 # C1: two platform anchors in one section
@@ -460,7 +459,7 @@ $rg = Invoke-Closer ("## Insights`n`n### Concentration: 61.5 conversions`n`n- Th
 Ok (HasT $rg 'untraceable-number') 'T3 ...and fails without that echo'
 $rg = Invoke-Closer ("## Insights: 61.5 conversions`n`n### Detail`n`n- 3 of 7 campaigns produced 61.5 conversions. <!-- finding:WIN#1 -->`n") $gapFacts
 Ok (HasT $rg 'untraceable-number') 'H9 nothing is lent from a child section'
-$rg = Invoke-Closer ("## Context`n`n### The client logged 245 leads <!-- annotation:ANN#1 -->`n`n- The client wrote: We logged 245 leads by hand in the first week. <!-- annotation:ANN#1 -->`n") $gapFacts
+$rg = Invoke-Closer ("## Data notes`n`n### The team logged 245 leads <!-- annotation:ANN#1 -->`n`n- The team logged 245 leads by hand in the first week. <!-- annotation:ANN#1 -->`n") $gapFacts
 Ok ((@($rg.violations | Where-Object { $_.type -eq 'untraceable-number' -and $_.snippet -eq '245' })).Count -eq 1) ('T2 an annotation anchor on a heading lends it nothing; the body line still traces (' + (GapV $rg) + ')')
 Ok (([string](Get-HeadingTraceLine ([ordered]@{ header='Note <!-- annotation:ANN#1 --> <!-- finding:WIN#1 --> <!-- estimate:EST#1 -->'; level=3; kind='general'; isTitle=$false; text='' }) $false $gapFacts)) -notmatch 'annotation:|estimate:') 'T2 only finding anchors survive on the traced heading line'
 
@@ -483,6 +482,70 @@ Ok (-not (HasT $rg 'multiline-comment')) 'an arrow "-->" in prose with no commen
 Ok ((@(Test-MultilineComments "a <!-- x`nb -->`nc`nd`ne --> f")).Count -eq 2) 'T10 once a spanning comment has closed, a later bare "-->" is clean again'
 Ok ((@(Test-MultilineComments "<!-- a --> x --> y")).Count -eq 0) 'T10 a stray "-->" after a complete comment, with nothing open, is clean'
 Ok ((@(Test-MultilineComments ("x" * 50 + ("<!-- a " * 20000)))).Count -eq 1) 'a long line of unclosed openers yields one violation'
+
+# ---------- EXTR-aPrevPass-1: shares never back a comparison; previous-only rows carry no delta ----------
+Ok ((Test-ShareEvidenceKey 'share') -and (Test-ShareEvidenceKey 'previousShare') -and (Test-ShareEvidenceKey 'effortShare') -and (Test-ShareEvidenceKey 'resultShare')) 'PO share evidence keys are recognised (share, previousShare, effortShare, resultShare)'
+Ok (Test-ShareEvidenceKey 'someFutureShare') 'PO an unknown key ending in Share is a share (fail closed)'
+Ok (-not (Test-ShareEvidenceKey 'impressionShare') -and -not (Test-ShareEvidenceKey 'lostToBudget') -and -not (Test-ShareEvidenceKey 'rowDelta')) 'PO measured-metric and delta keys are not shares'
+$poJson = @'
+{ "meta": { "hasComparison": true, "comparisonCaveats": [], "annotations": [],
+    "providers": [ {"id":"google_ads","name":"Google Ads","category":"ads"} ] },
+  "platforms": [
+    { "id":"google_ads", "name":"Google Ads", "hasComparison": true,
+      "headline": { "conv": {"metric":"Conversions","id":"google_ads:conversions","type":"number","hasComparison":true,"displayCurrent":"100","displayPrevious":"120","displayDelta":"-16.7%"} },
+      "breakdowns": [ { "widgetId":"w-act", "dimensions":["Conversion action"], "rowCount":1, "shown":1, "previousOnlyRows":1, "previousOnlyShown":1, "rows": [
+        { "label":"Calls", "values": { "Conversions": {"display":"100","type":"number","hasComparison":true,"displayPrevious":"80","delta":"+25.0%"} } },
+        { "label":"Directions", "previousOnly": true, "values": { "Conversions": {"type":"number","hasComparison":false,"displayPrevious":"517"} } } ] } ],
+      "timeSeries": [] } ],
+  "findings": { "wins": [], "losses": [], "discrepancies": [], "dataGaps": [],
+    "anomalies": [
+      {"ruleId":"ANOM_PREVIOUS_ONLY","severity":"major","platform":"Google Ads","statement":"Google Ads by Conversion action: 'Directions' appears only in the previous period (Conversions 517 then, no row this period) - 84% of the previous period's Conversions - within a 62% subset of Google Ads previous-period Conversions; check whether it was excluded from the Conversions total or stopped, before reading the change in Conversions as performance","evidence":{"previous":"517","previousShare":"84%"},"scope":{"widgetTotal":615.59,"canonicalTotal":992.9,"sharePct":62,"window":"previous"},"fid":"ANOM_PREVIOUS_ONLY#1"},
+      {"ruleId":"ANOM_PREVIOUS_ONLY","severity":"info","platform":"Google Ads","statement":"Google Ads by Conversion action: 'Chat' appears only in the previous period (Conversions 0.4 then, no row this period) - under 1% of the previous period's Conversions; check whether it was excluded from the Conversions total or stopped, before reading the change in Conversions as performance","evidence":{"previous":"0.4"},"fid":"ANOM_PREVIOUS_ONLY#2"},
+      {"ruleId":"ANOM_CONCENTRATION","severity":"info","platform":"Google Ads","statement":"Google Ads by Device: 'MOBILE' is 70% of Conversions (700 of 1,000) - within a 35% subset of Google Ads Conversions","evidence":{"share":"70%"},"scope":{"widgetTotal":1000,"canonicalTotal":2857,"sharePct":35},"fid":"ANOM_CONCENTRATION#1"},
+      {"ruleId":"ANOM_SEGMENT_DIVERGENCE","severity":"info","platform":"Google Ads","statement":"Google Ads by Device: 'DESKTOP' Conversions moved +62.0% vs the Conversions total -10.0%","evidence":{"rowDelta":"+62.0%","totalDelta":"-10.0%"},"scope":{"widgetTotal":1000,"canonicalTotal":1613,"sharePct":62},"fid":"ANOM_SEGMENT_DIVERGENCE#1"}
+    ] } }
+'@
+# Headline -16.7% and row delta +25.0% are chosen to collide with no share below (84, 62, 70, 35, 1),
+# so a comparison claim on a share has no OTHER comparative candidate to trace to.
+$poFacts = $poJson | ConvertFrom-Json
+$poHead = "## Google Ads`n<!-- platform:google_ads -->`n"
+# the incident's misread: an 84% share of the previous total presented as an 84% drop
+$rPo = Invoke-Closer ($poHead + "Conversions dropped 84% this period. <!-- finding:ANOM_PREVIOUS_ONLY#1 -->`n") $poFacts
+Ok (HasT $rPo 'comparison-without-data') 'PO1 "dropped 84%" backed only by the previous-only share -> comparison-without-data'
+Ok (-not (HasT $rPo 'untraceable-number')) 'PO1 the 84% still traces (shares trace, they just cannot back a comparison)'
+$rPo = Invoke-Closer ($poHead + "Directions was 84% of the previous period's conversions (517) and has no row this period. <!-- finding:ANOM_PREVIOUS_ONLY#1 -->`n") $poFacts
+Ok (-not (HasT $rPo 'comparison-without-data') -and -not (HasT $rPo 'untraceable-number')) ('PO1 the share stated as a share is clean (' + (@($rPo.violations | ForEach-Object { $_.type }) -join ',') + ')')
+$rPo = Invoke-Closer ($poHead + "Conversions fell 62% this period. <!-- finding:ANOM_PREVIOUS_ONLY#1 -->`n") $poFacts
+Ok (HasT $rPo 'comparison-without-data') 'PO2 the previous-window scope percent cannot back a comparison either'
+$rPo = Invoke-Closer ($poHead + "Conversions fell 1% this period. <!-- finding:ANOM_PREVIOUS_ONLY#2 -->`n") $poFacts
+Ok (HasT $rPo 'comparison-without-data') 'PO2 the "under 1%" percent of an ANOM_PREVIOUS_ONLY statement cannot back a comparison'
+# the evidence key alone is enough: a finding whose statement does not repeat its share
+$poFacts2 = $poJson | ConvertFrom-Json
+$poFacts2.findings.anomalies[0].statement = "Google Ads: 'Directions' appears only in the previous period"
+$rPo = Invoke-Closer ($poHead + "Conversions dropped 84% this period. <!-- finding:ANOM_PREVIOUS_ONLY#1 -->`n") $poFacts2
+Ok (HasT $rPo 'comparison-without-data') 'PO3 a previousShare evidence value alone cannot back a comparison'
+# other rules: a share in the statement equal to a share evidence value is non-comparative
+$rPo = Invoke-Closer ($poHead + "Mobile conversions grew 70%. <!-- finding:ANOM_CONCENTRATION#1 -->`n") $poFacts
+Ok (HasT $rPo 'comparison-without-data') 'PO4 a concentration share (statement + share evidence) cannot back "grew 70%"'
+$rPo = Invoke-Closer ($poHead + "Mobile is 70% of conversions (700 of 1,000). <!-- finding:ANOM_CONCENTRATION#1 -->`n") $poFacts
+Ok (-not (HasT $rPo 'comparison-without-data') -and -not (HasT $rPo 'untraceable-number')) ('PO4 the concentration share stated as a share is clean (' + (@($rPo.violations | ForEach-Object { $_.type }) -join ',') + ')')
+$rPo = Invoke-Closer ($poHead + "Mobile conversions grew 35%. <!-- finding:ANOM_CONCENTRATION#1 -->`n") $poFacts
+Ok (HasT $rPo 'comparison-without-data') 'PO4 the scope.sharePct subset percent cannot back a comparison'
+$rPo = Invoke-Closer ($poHead + "Display spend increased 40%. <!-- finding:ANOM_SHARE_MISMATCH#1 -->`n") $factsObj
+Ok (HasT $rPo 'comparison-without-data') 'PO4 an effortShare (statement + evidence) cannot back "increased 40%"'
+# a delta that happens to equal a share of the same finding keeps its comparison
+$rPo = Invoke-Closer ($poHead + "Desktop conversions grew 62.0% while the total fell 10.0%. <!-- finding:ANOM_SEGMENT_DIVERGENCE#1 -->`n") $poFacts
+Ok (-not (HasT $rPo 'comparison-without-data')) 'PO5 a delta equal to the scope share stays comparative (a non-share evidence value has it)'
+# the breakdown: a previous-only row publishes no current, no delta, and its previous is non-comparative
+$rPo = Invoke-Closer ($poHead + "Directions fell 100.0% to nothing.`n") $poFacts
+Ok (HasT $rPo 'untraceable-number') 'PO6 "fell 100.0%" on a previous-only row has no delta to trace to'
+$rPo = Invoke-Closer ($poHead + "Directions dropped from 517 conversions.`n") $poFacts
+Ok (HasT $rPo 'comparison-without-data') 'PO6 the previous-only row''s previous value cannot back a comparison'
+$rPo = Invoke-Closer ($poHead + "Directions recorded 517 conversions in the previous period and has no row this period.`n") $poFacts
+Ok (-not (HasT $rPo 'untraceable-number') -and -not (HasT $rPo 'comparison-without-data')) 'PO6 the previous-only row''s previous value still traces as a plain figure'
+# unchanged: an ordinary row keeps its comparison
+$rPo = Invoke-Closer ($poHead + "Calls rose 25.0% to 100 conversions.`n") $poFacts
+Ok (-not (HasT $rPo 'comparison-without-data') -and -not (HasT $rPo 'untraceable-number')) 'PO6 an ordinary breakdown row still backs its own delta'
 
 Write-Host ''
 Write-Host ("Test-Closer: {0} passed, {1} failed." -f $script:pass,$script:fail)

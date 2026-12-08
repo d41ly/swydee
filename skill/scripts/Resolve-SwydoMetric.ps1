@@ -98,7 +98,7 @@ $myFacts=$Facts; $myRequestFile=$RequestFile; $myOutFile=$OutFile; $myReplace=[b
 $script:DmVersion = 2            # v1 entries could come from a request-asserted widget; the closer rejects them
 # Facts versions for which "a count shown without decimals is an exact integer" has been verified against
 # Analyze-SwydoReport.ps1 Format-Metric and real data. Filtered terms are refused for any other version.
-$script:DmFactsVersions = @(3,4)
+$script:DmFactsVersions = @(3,4,5)   # 5 = EXTR-aPrevPass-1 previous-only rows (counted apart from rowCount)
 $script:DmMarker  = 'derived - not reported by the platform'
 $script:DmInv     = [Globalization.CultureInfo]::InvariantCulture
 $script:DmIdRx    = '\A[a-z0-9][a-z0-9_-]{0,63}\z'
@@ -404,7 +404,7 @@ function Resolve-DmRowsRoute($platform,$h,$filter,$which,$acct,$onlyWidgetId){
   foreach($c in $cands){
     $bd=$c.bd; $rows=@($bd.rows)
     $fail=$null
-    if([int]$bd.shown -ne [int]$bd.rowCount -or $rows.Count -ne [int]$bd.rowCount){ $fail="the '$dim' breakdown is truncated in the facts ($($rows.Count) of $($bd.rowCount) rows) - rows cannot be summed" }
+    if([int]$bd.shown -ne [int]$bd.rowCount -or [int]$bd.previousOnlyShown -ne [int]$bd.previousOnlyRows -or $rows.Count -ne ([int]$bd.rowCount + [int]$bd.previousOnlyRows)){ $fail="the '$dim' breakdown is truncated in the facts ($($rows.Count) of $($bd.rowCount) rows) - rows cannot be summed" }
     $matched=@()
     if(-not $fail){
       foreach($lbl in $wanted){
@@ -479,7 +479,7 @@ function Get-DmWidgetTotals($platform,$h,$filter,$which,$meta,$explicitId){
     if(-not $cn){ $w.reason="widget does not carry $($h.metric) addressably"; $out+=$w; continue }
     $tot=Get-DmRowsSum $rows $cn $which $unit
     if($tot.cells -gt 0){ $w.display=(Format-DmValue $tot.mid 'number' $null $tot.decimals) }
-    if([int]$bd.shown -ne [int]$bd.rowCount -or $rows.Count -ne [int]$bd.rowCount){ $w.reason="widget rows are truncated in the facts ($($rows.Count) of $($bd.rowCount))"; $out+=$w; continue }
+    if([int]$bd.shown -ne [int]$bd.rowCount -or [int]$bd.previousOnlyShown -ne [int]$bd.previousOnlyRows -or $rows.Count -ne ([int]$bd.rowCount + [int]$bd.previousOnlyRows)){ $w.reason="widget rows are truncated in the facts ($($rows.Count) of $($bd.rowCount))"; $out+=$w; continue }
     if($tot.unreadable -gt 0){ $w.reason="widget has cells that cannot be read as numbers"; $out+=$w; continue }
     if($tot.cells -eq 0){ $w.reason="widget has no $which-period values"; $out+=$w; continue }
     # A time-SERIES dimension anywhere in the widget (Month, Week, Date ... - not a cyclical one such
