@@ -1,6 +1,6 @@
 # ORCH-aPrevPass-3 — delivered reports recorded in the context trail without a manual step
 
-**Status:** INPROGRESS · rev-2 · 2026-12-08 · node a · Tier-2 · base e23e8eb6 · streams orchestration · review 2026-12-08-review-aPrevPass-2
+**Status:** CLOSED · rev-2 · 2026-12-08 · node a · Tier-2 · base e23e8eb6 · streams orchestration · review 2026-12-08-review-aPrevPass-2 · landed e38ce4a
 
 ## 1. Goal
 

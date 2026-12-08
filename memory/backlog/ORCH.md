@@ -15,5 +15,5 @@
 - OPEN · ORCH-aLucidCounsel-10 · derived metrics for trend facts, or a clear refusal message; step 2a is unavailable in Mode C today.
 - OPEN · ORCH-aLucidCounsel-11 · decide whether report-shape changes need a mode flag under AGENTS.md section 1 ("land risky behavior dark"); -1 landed without one as a recorded deviation.
 - CLOSED - ORCH-aPrevPass-1 - merged b88a80c - context trail + blocking backfill gate, SKILL.md steps 2c and 7b, Since last report section -> [spec](../builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-2.md)
-- OPEN - ORCH-aPrevPass-3 - -Sync records a delivered report in the trail by comparing it with swydee's archived run; changed recommendations go to a read -> [spec](../builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-3.md)
+- CLOSED - ORCH-aPrevPass-3 - merged e38ce4a - -Sync records a delivered report in the trail by comparing it with swydee's archived run; changed recommendations go to a read -> [spec](../builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-3.md)
 - OPEN - ORCH-aPrevPass-2 - fan-out slices carry no trail; the orchestrator hand-carries known data issues into each analyst prompt. A slice that carries the trail's data issues would remove the hand step. Deferred from review-1.
