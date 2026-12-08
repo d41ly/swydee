@@ -1302,23 +1302,69 @@ function Test-WidgetOwnDateRange($rawWidget){
 # the same campaign; two campaigns sharing a name stay two), else its display label. Tagged, so an id
 # can never equal a label, and joined with U+001F, so no label character can forge a separator
 # (the old '|' -> '/' escape made 'A|B' and 'A/B' one key).
+function Test-PrevPassIdProperty($p){
+  if($null -eq $p -or $p.Name -cnotmatch '^(id|Id|ID)$|_id$|_ID$|[a-z]Id$'){ return $false }
+  $v=$p.Value
+  return [bool]($null -ne $v -and ($v -is [string] -or $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and ([string]$v) -ne '')
+}
 function Get-PrevPassCellKey($c,[bool]$useIds){
   if($useIds -and $null -ne $c -and $c -isnot [string] -and $null -ne $c.PSObject){
     $ids=@()
-    foreach($p in $c.PSObject.Properties){
-      if($p.Name -cmatch '^(id|Id|ID)$|_id$|_ID$|[a-z]Id$'){
-        $v=$p.Value
-        if($null -ne $v -and ($v -is [string] -or $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and ([string]$v) -ne ''){ $ids += ([string]$p.Name + '=' + [string]$v) }
-      }
-    }
+    foreach($p in $c.PSObject.Properties){ if(Test-PrevPassIdProperty $p){ $ids += ([string]$p.Name + '=' + [string]$p.Value) } }
     if($ids.Count -gt 0){ return ('id:' + ((@($ids) | Sort-Object) -join ';')) }
   }
   return ('label:' + [string](DimName $c))
 }
-function Get-PrevPassRowKey($cells,[int]$nd,[bool]$useIds){
+# EXTR-aMatchedShape-1. A cell that names nothing: no cell, a blank label, or DimName's '(group)' (a
+# cell with no string property, e.g. a grouped cell listing several campaigns). Judged on the LABEL
+# alone and the same way for a raw cell and a normalized string, so an id cannot hide a blank label.
+function Test-PrevPassBlankCell($c){
+  if($null -eq $c){ return $true }
+  $v=$null
+  if($c -is [string]){ $v=$c } else { $v=DimName $c }
+  return [bool]($null -eq $v -or [string]::IsNullOrWhiteSpace([string]$v) -or [string]$v -eq '(group)')
+}
+# The sorted id property NAMES a cell carries ('' for none): one position keys by id only when every
+# named cell on both sides carries the same set (a cell with an extra customer_id would never match).
+function Get-PrevPassCellIdNames($c){
+  if($null -eq $c -or $c -is [string] -or $null -eq $c.PSObject){ return '' }
+  $names=@(); foreach($p in $c.PSObject.Properties){ if(Test-PrevPassIdProperty $p){ $names += [string]$p.Name } }
+  return ((@($names) | Sort-Object) -join ';')
+}
+# $idBasis: one bool for every position, or one per position (EXTR-aMatchedShape-1 S1). A blank cell
+# keys as 'blank:' on both sides whatever the basis.
+function Get-PrevPassRowKey($cells,[int]$nd,$idBasis){
   $arr=@($cells)
-  $parts=@(for($i=0;$i -lt $nd;$i++){ $cv=$null; if($i -lt $arr.Count){ $cv=$arr[$i] }; Get-PrevPassCellKey $cv $useIds })
+  $ib=@($idBasis)
+  if($ib.Count -ne 1 -and $ib.Count -ne $nd){ throw "Get-PrevPassRowKey: idBasis has $($ib.Count) entries for $nd dimension(s)" }
+  $parts=@(for($i=0;$i -lt $nd;$i++){
+    $cv=$null; if($i -lt $arr.Count){ $cv=$arr[$i] }
+    $bi=$ib[0]; if($ib.Count -eq $nd){ $bi=$ib[$i] }
+    if(Test-PrevPassBlankCell $cv){ 'blank:' } else { Get-PrevPassCellKey $cv ([bool]$bi) }
+  })
   return ($parts -join [string][char]0x1F)
+}
+# Per-position id basis (S1): ids only when the current raw cells are aligned with the rows and every
+# NAMED cell at that position, on both sides, carries the same non-empty set of id property names.
+function Get-PrevPassIdBasis($curCells,$prevCells,[int]$nd,[bool]$rawAligned){
+  $out=@(for($i=0;$i -lt $nd;$i++){
+    $ok=$rawAligned; $sig=$null; $seen=$false
+    if($ok){
+      foreach($side in @(,$curCells) + @(,$prevCells)){
+        foreach($rc in @($side)){
+          $ca=@($rc); $cv=$null; if($i -lt $ca.Count){ $cv=$ca[$i] }
+          if(Test-PrevPassBlankCell $cv){ continue }
+          $s=Get-PrevPassCellIdNames $cv
+          if($s -eq ''){ $ok=$false; break }
+          if($null -eq $sig){ $sig=$s } elseif($sig -ne $s){ $ok=$false; break }
+          $seen=$true
+        }
+        if(-not $ok){ break }
+      }
+    }
+    [bool]($ok -and $seen)
+  })
+  return ,@($out)
 }
 # Display-rounding allowance for "these rows sum to that total": half a unit in the 2nd decimal per
 # summed figure, plus 1e-6 relative for float accumulation. A top-N cut drops whole rows, which is far
@@ -1376,28 +1422,69 @@ function Merge-PreviousPeriodRows($normW,$prevObj){
   for($j=0;$j -lt $cmets.Count;$j++){ if([string]$pmets[$j].id -ne [string]$cmets[$j].id){ $res.status='incomplete'; $res.reason='metric-mismatch'; return $res } }
   if($pdims.Count -ne $dimNames.Count){ $res.status='incomplete'; $res.reason='dimension-mismatch'; return $res }
   $nd=$dimNames.Count
+  # EXTR-aMatchedShape-1 S5: the previous pull must break down by the SAME dimensions, in the same
+  # order - by id where both sides carry one, else by name. A count match alone let a reordered or
+  # swapped breakdown key every row differently.
+  $shpPdNodes=@(); try { $shpPdNodes=@($prevObj.data.widget.dims.edges | ForEach-Object { $_.node }) } catch { $shpPdNodes=@() }
+  for($i=0;$i -lt $nd;$i++){
+    $shpCid=''; $shpCnm=[string]$dimNames[$i]
+    if($i -lt $dimRefs.Count -and $dimRefs[$i]){ $shpCid=[string]$dimRefs[$i].id; if($dimRefs[$i].name){ $shpCnm=[string]$dimRefs[$i].name } }
+    $shpPid=''; $shpPnm=''
+    if($i -lt $shpPdNodes.Count -and $shpPdNodes[$i]){ $shpPid=[string]$shpPdNodes[$i].id; $shpPnm=[string]$shpPdNodes[$i].name }
+    if($shpCid -ne '' -and $shpPid -ne ''){ if($shpCid -ne $shpPid){ $res.status='incomplete'; $res.reason='dimension-mismatch'; return $res } }
+    elseif($shpCnm -ne $shpPnm){ $res.status='incomplete'; $res.reason='dimension-mismatch'; return $res }
+  }
   $rowsArr=@($normW.rows | Where-Object { $null -ne $_ })
   # Cell ids live on the RAW cells; rows[i] was built from raw edges[i]. Only when that alignment holds
-  # are ids used - on BOTH sides, so a side never keys by id while the other keys by label.
+  # can ids be used, and then per position and on BOTH sides (Get-PrevPassIdBasis).
   $rawEdges=@(); try { $rawEdges=@($normW.raw.data.edges) } catch { $rawEdges=@() }
-  $useIds=($rawEdges.Count -eq $rowsArr.Count)
-  # ---- index both sides; a key seen twice on EITHER side makes every match a guess ----
-  $curIdx=@{}; $curTotal=$null; $curData=@(); $dup=$false
+  $rawAligned=($rawEdges.Count -eq $rowsArr.Count)
+  # ---- collect both sides' dimension cells before keying anything ----
+  $curTotal=$null; $curData=@(); $shpCurCells=@()
   for($ri=0;$ri -lt $rowsArr.Count;$ri++){
     $r=$rowsArr[$ri]
     if([string]$r.kind -eq 'total'){ if($null -eq $curTotal){ $curTotal=$r }; continue }
     if([string]$r.kind -ne 'data'){ continue }
-    if($useIds){ $k=Get-PrevPassRowKey @($rawEdges[$ri].node.cells) $nd $true }
-    else { $k=Get-PrevPassRowKey @($r.dimensions.Values) $nd $false }
-    if($curIdx.ContainsKey($k)){ $dup=$true } else { $curIdx[$k]=$r }
+    if($rawAligned){ $shpCurCells += ,@($rawEdges[$ri].node.cells) } else { $shpCurCells += ,@($r.dimensions.Values) }
     $curData += ,$r
   }
-  $prevIdx=@{}; $prevTotal=$null; $prevData=@()
+  $prevTotal=$null; $shpPrevNodes=@()
   foreach($e in $edges){
     $node=$e.node
     if($node.isSubtotals){ continue }
     if($node.isTotals){ if($null -eq $prevTotal){ $prevTotal=$node }; continue }
-    $k=Get-PrevPassRowKey @($node.cells) $nd $useIds
+    $shpPrevNodes += ,$node
+  }
+  # S6: every previous row must carry one cell per dimension and per metric; one cell short shifts the
+  # metrics left and the sum checks below cannot see it.
+  $shpWant=$nd + $cmets.Count
+  foreach($node in (@($shpPrevNodes) + @(@($prevTotal) | Where-Object { $null -ne $_ }))){
+    if(@($node.cells).Count -ne $shpWant){ $res.status='incomplete'; $res.reason='cell-count-mismatch'; return $res }
+  }
+  $shpPrevCells=@(foreach($node in $shpPrevNodes){ ,@($node.cells) })
+  # S2: a position that names nothing on one side but names something on the other cannot be keyed
+  # alike. QCU November 2026: October's 'Location / Campaign name' rows carried a grouped campaign cell
+  # (two campaigns ran), November's named its one campaign, and every October row read as gone.
+  # Judged only when both sides have data rows: an empty side has nothing to mis-key.
+  if($curData.Count -gt 0 -and $shpPrevNodes.Count -gt 0){
+    for($i=0;$i -lt $nd;$i++){
+      $shpCurAll=$true; foreach($rc in $shpCurCells){ $ca=@($rc); $cv=$null; if($i -lt $ca.Count){ $cv=$ca[$i] }; if(-not (Test-PrevPassBlankCell $cv)){ $shpCurAll=$false; break } }
+      $shpPrevAll=$true; foreach($rc in $shpPrevCells){ $ca=@($rc); $cv=$null; if($i -lt $ca.Count){ $cv=$ca[$i] }; if(-not (Test-PrevPassBlankCell $cv)){ $shpPrevAll=$false; break } }
+      if($shpCurAll -ne $shpPrevAll){ $res.status='incomplete'; $res.reason='key-shape-mismatch'; return $res }
+    }
+  }
+  $shpBasis=Get-PrevPassIdBasis $shpCurCells $shpPrevCells $nd ([bool]$rawAligned)
+  # ---- index both sides; a key seen twice on EITHER side makes every match a guess ----
+  $curIdx=@{}; $shpCurKeys=@(); $dup=$false
+  for($ci=0;$ci -lt $curData.Count;$ci++){
+    $k=Get-PrevPassRowKey $shpCurCells[$ci] $nd $shpBasis
+    if($curIdx.ContainsKey($k)){ $dup=$true } else { $curIdx[$k]=$curData[$ci] }
+    $shpCurKeys += $k
+  }
+  $prevIdx=@{}; $prevData=@()
+  for($pi=0;$pi -lt $shpPrevNodes.Count;$pi++){
+    $node=$shpPrevNodes[$pi]
+    $k=Get-PrevPassRowKey $shpPrevCells[$pi] $nd $shpBasis
     if($prevIdx.ContainsKey($k)){ $dup=$true } else { $prevIdx[$k]=$node }
     $prevData += ,([pscustomobject]@{ key=$k; node=$node })
   }
@@ -1410,10 +1497,11 @@ function Merge-PreviousPeriodRows($normW,$prevObj){
       if((Test-ProbeNumeric $pv) -and (Test-ProbeNumeric $cv) -and -not (Test-ProbeNumberEqual $pv $cv)){ $res.totalMismatch=$true; break }
     }
   }
-  $cands=@()
+  $cands=@(); $shpMatched=@{}
   foreach($pd in $prevData){
     $node=$pd.node
     if($curIdx.ContainsKey($pd.key)){
+      $shpMatched[$pd.key]=$true
       $res.rowsCompared=[int]$res.rowsCompared+1
       $mv=@($curIdx[$pd.key].metrics.Values)
       for($j=0;$j -lt $cmets.Count -and $j -lt $mv.Count;$j++){
@@ -1425,6 +1513,32 @@ function Merge-PreviousPeriodRows($normW,$prevObj){
     $any=$false
     for($j=0;$j -lt $cmets.Count;$j++){ $pv=$node.cells[$nd+$j]; if((Test-ProbeNumeric $pv) -and [double]$pv -ne 0){ $any=$true; break } }
     if($any){ $cands += ,$node }
+  }
+  # ---- EXTR-aMatchedShape-1: before calling anything previous-only, prove the keys line up. These run
+  # only when there ARE candidates, so a table with nothing to add is never refused by them. ----
+  if($cands.Count -gt 0){
+    # S4: a candidate that names nothing at a position the CURRENT side names cannot be told apart from
+    # a current row. A position blank on every current row (QCU's 'Bidding strategy status', empty in
+    # both months) keys 'blank:' alike on both sides and is no evidence of a mis-key.
+    $shpCurNamed=@(for($i=0;$i -lt $nd;$i++){
+      $hit=$false; foreach($rc in $shpCurCells){ $ca=@($rc); $cv=$null; if($i -lt $ca.Count){ $cv=$ca[$i] }; if(-not (Test-PrevPassBlankCell $cv)){ $hit=$true; break } }
+      $hit
+    })
+    foreach($cn in $cands){
+      $ca=@($cn.cells)
+      for($i=0;$i -lt $nd;$i++){ $cv=$null; if($i -lt $ca.Count){ $cv=$ca[$i] }; if($shpCurNamed[$i] -and (Test-PrevPassBlankCell $cv)){ $res.status='incomplete'; $res.reason='key-shape-mismatch'; return $res } }
+    }
+    # S7: a current row that HAS a previous value must be in the previous pull; one that is not means
+    # the two pulls key that row differently.
+    $shpAnyCmp=$false
+    for($ci=0;$ci -lt $curData.Count;$ci++){
+      $hasCmp=$false
+      foreach($mv in @($curData[$ci].metrics.Values)){ if(Test-ProbeNumeric $mv.compare){ $shpAnyCmp=$true; if([double]$mv.compare -ne 0){ $hasCmp=$true } } }
+      if($hasCmp -and -not $shpMatched.ContainsKey($shpCurKeys[$ci])){ $res.status='incomplete'; $res.reason='key-shape-mismatch'; return $res }
+    }
+    # S8: with no comparison column to cross-check against, a table where no row matched at all is
+    # more likely mis-keyed than wholly replaced. Not checked, never guessed.
+    if(-not $shpAnyCmp -and $curData.Count -gt 0 -and [int]$res.rowsCompared -eq 0){ $res.status='incomplete'; $res.reason='no-shared-rows'; return $res }
   }
   $res.status='ok'
   if($cands.Count -eq 0){ return $res }

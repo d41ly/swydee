@@ -2,7 +2,7 @@
 
 <!-- kickoff-manifest: v1.1 · instantiated from coding-governance skills/session-kickoff/MANIFEST-TEMPLATE.md -->
 <!-- manifest-audit
-last-audit: 2026-12-08T16:37:21+02:00 @ e38ce4aaf0f37f953d92049af360b9fe2ab10844
+last-audit: 2026-12-08T16:50:29+02:00 @ d6ccfb3a88ff03134232ce677cf513e470b51d89
 watch: AGENTS.md; skill; tests; tools; scripts; memory-tree; memory-recall; .memory-tree.conf
 verify-paths: AGENTS.md; memory/builds/aCanonicalClient/spec/2026-07-07-spec-aCanonicalClient-1.md; tools/gate-legs.json
 check-script: scripts/manifest-check.sh
@@ -105,9 +105,10 @@ from the repo root).
 
 ALL suites re-run green on every unit, not just the touched one (green-count contract: a unit is
 additive on its suite's count; other suites' counts stay unchanged). Baseline at adoption:
-2436 assertions across the 11 suites after ORCH-aPrevPass-3 (ORCH-aPrevPass-1 added the Context suite) --
-the total is the SUM of the per-suite figures, so an arithmetic slip is self-evident: Extractor 555,
+2462 assertions across the 11 suites after EXTR-aMatchedShape-1 (ORCH-aPrevPass-1 added the Context suite) --
+the total is the SUM of the per-suite figures, so an arithmetic slip is self-evident: Extractor 581,
 Analyze 806, ResolveMetric 270, Forecast 256, Closer 184, TrendAnalyze 76, TrendFacts 24, Archive 94, Ledger 50, Sync 4, Context 117.
+Was 2436 after ORCH-aPrevPass-3 (Extractor 555).
 Was 2387 after EXTR-aPrevPass-1 + ORCH-aPrevPass-1 (Context 68).
 Was 2045 across 10 suites after ANLZ-aModeledGap-8 (ANLZ-aDerivedMetric-1 added the ResolveMetric suite).
 Was 1977 after ANLZ-aDerivedMetric-1, 1678 after ANLZ-aModeledGap-1 alone, and 1484 across 8 suites after EXTR-aStrictSchema-1 + the ANOM_BUDGET_CONSTRAINED impression-share fix.
@@ -295,6 +296,10 @@ true. Keep each to one line; link out for detail.*
   blob is LF and `git check-attr` is correct, so this is a checkout artifact, not drift: fix with
   `git checkout -- .claude/skills/memory-recall/SKILL.md`. Do not "fix" it by re-scaffolding.
   Prune when a new worktree is observed to produce LF unaided.
+- Swydo returns a **grouped cell** (`DimName` gives `(group)`) when one dimension value spans several
+  entities, e.g. a location row in a month two campaigns ran. The same row is then keyed differently
+  in a month with one campaign. The previous pass treats such a cell as naming nothing and does not
+  check the table (EXTR-aMatchedShape-1); never key or match on a `(group)` label.
 - The agent harness's PowerShell tool is **PowerShell 7.x**, not the 5.1 this project targets. Ad-hoc
   checks run through it will silently accept `&&`, ternaries and `??` that the real runtime rejects.
   Always spell out `powershell.exe -NoProfile -File <script>` for anything whose 5.1 behaviour
