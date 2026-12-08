@@ -460,7 +460,9 @@ foreach($bad in 'value','basisVersion','synthesizedFrom'){ A (-not ($h9.canonica
 # the aCandidTally cell-key waiver; matrixVersion 2 = the matrix reads by resolved key;
 # factsVersion 3 = the lean-facts subtraction then EXTR-aUniformLattice-1's period strings.
 # factsVersion 4 = ANLZ-aUniformLattice-9 added dimension/metricId/scope to row findings.
-A ($r9.facts.meta.canonicalVersion -eq 4 -and $r9.facts.meta.factsVersion -eq 4) "e2e14: canonicalVersion=4 (P5 + cell-key waivers), factsVersion=4 (lean facts, proven periods, row-scope)"
+# factsVersion 5 = EXTR-aPrevPass-1: previous-only breakdown rows (previousOnly, no current display),
+#   previousOnlyRows/previousOnlyShown, meta.previousPass, and the full-previous-month compare window.
+A ($r9.facts.meta.canonicalVersion -eq 4 -and $r9.facts.meta.factsVersion -eq 5) "e2e14: canonicalVersion=4 (P5 + cell-key waivers), factsVersion=4 (lean facts, proven periods, row-scope)"
 A ($r9.facts.meta.matrixVersion -eq 2) "e2e14/aCandidTally: matrixVersion=2 - the matrix reads by resolved key now, so its own marker moves too"
 # 15. GAP_NO_ACCOUNT_TOTAL shape: info + fid + evidence.metrics
 $g15 = GetFind $r8.facts 'GAP_NO_ACCOUNT_TOTAL'
@@ -1619,7 +1621,7 @@ $row21 = @($bd21.rows | Where-Object { $_.label -eq 'A' })[0]
 A (@($row21.valuesById.PSObject.Properties.Name).Count -eq 2) "AC21 a v2 collided pair yields TWO valuesById entries, where it used to yield none"
 A ($row21.valuesById.'google-adwords:clicks'.display -ne $row21.valuesById.'facebook-ads:clicks'.display) "AC21 and the two carry different numbers, each its own"
 A ($row21.valuesById.'facebook-ads:clicks'.display -eq '150') "AC21 the second metric's own row value, not the first's"
-A ($l8c.facts.meta.factsVersion -eq 4) "L8 AC5 factsVersion is 4 (bumped again by ANLZ-aUniformLattice-9)"
+A ($l8c.facts.meta.factsVersion -eq 5) "L8 AC5 factsVersion is 5 (bumped by ANLZ-aUniformLattice-9, then by EXTR-aPrevPass-1)"
 Write-Host "== EXTR-aUniformLattice-1: fail closed on an unproven compare window =="
 # D5: the extractor CANNOT decline to send a compare (ComparePeriod! is required, measured at HTTP
 # 400 three ways), so the gate lives here. An untrusted basis must suppress EVERY comparative field.
@@ -1665,6 +1667,58 @@ A ($fLegacy.meta.currentPeriod -notmatch '^\d{4}-\d{2}-\d{2}\.\.') "S7 a documen
 A ($fLegacy.meta.periodConfidence -ne 'resolved') "S7 and its confidence is never 'resolved'"
 A ($fLegacy.meta.compareBasis -eq 'unknown') "S7 an extraction with no compareBasis reads as 'unknown', not 'untrusted' (older artifacts keep comparing)"
 A ($null -ne (Hl $fLegacy 'google-adwords' 'google-adwords:clicks')) "S7 a legacy document still analyzes"
+
+Write-Host "== EXTR month compare: calendar-length and seasonality caveats =="
+# A STATIC one-month primary (no measure), with the extractor's resolved windows.
+function MonthDoc($basis,$prevStart,$prevEnd,$curLen,$prevLen,[switch]$Relative,[switch]$NoResolved){
+  $d = MkDoc @( (DW 'm-kpi' 'google-adwords' 'Google Ads' @() @((Met 'Clicks' 'google-adwords:clicks' $null)) @((KRow @{Clicks=(Cell 100 80)}))) ) 'month'
+  if(-not $Relative){ $d.report.dateRange = [pscustomobject]@{ primary=[pscustomobject]@{ start='2026-11-01'; end='2026-11-30'; type='STATIC' } } }
+  if($basis){ $d.meta | Add-Member -NotePropertyName compareBasis -NotePropertyValue $basis -Force }
+  if(-not $NoResolved){
+    $d.meta | Add-Member -NotePropertyName periodResolved -NotePropertyValue ([pscustomobject]@{
+      current=[pscustomobject]@{start='2026-11-01';end='2026-11-30'}; previous=[pscustomobject]@{start=$prevStart;end=$prevEnd}
+      lengthDays=$curLen; currentLengthDays=$curLen; previousLengthDays=$prevLen
+      basis=$(if($curLen -ne $prevLen){'previous-calendar-month'}else{'previous-period'}); anchorDate='2026-12-07' }) -Force
+  }
+  return $d
+}
+function CavIds($facts){ @(@($facts.meta.comparisonCaveats) | Where-Object { $_ } | ForEach-Object { [string]$_.id }) }
+function Cav($facts,$id){ @(@($facts.meta.comparisonCaveats) | Where-Object { $_ -and $_.id -eq $id })[0] }
+
+# calendar-length emitted when the lengths differ (Nov 30 days vs the whole 31-day October)
+$fCL = (RunAnalyze (MonthDoc 'computed' '2026-10-01' '2026-10-31' 30 31)).facts
+$cl = Cav $fCL 'calendar-length'
+A ($null -ne $cl) "MCA1 calendar-length emitted when the window lengths differ"
+A ($cl.text -match '2026-11-01 to 2026-11-30' -and $cl.text -match '2026-10-01 to 2026-10-31') "MCA1 the caveat names both windows"
+A ($cl.text -match 'has 30 days' -and $cl.text -match 'has 31 days' -and $cl.text -match '1 day fewer') "MCA1 day counts and their difference come from the data (no reader arithmetic)"
+A ($cl.text -match 'impressions, clicks, cost and conversions move with the number of days' -and $cl.text -match 'Rates .* do not depend on the number of days') "MCA1 says totals move with days and rates do not"
+A (@(CavIds $fCL | Where-Object { $_ -eq 'calendar-length' }).Count -eq 1) "MCA1 emitted exactly once"
+# not emitted when equal, or untrusted
+$fEq = (RunAnalyze (MonthDoc 'computed' '2026-10-02' '2026-10-31' 30 30)).facts
+A ((CavIds $fEq) -notcontains 'calendar-length') "MCA2 no calendar-length when the lengths are equal (same-length fallback)"
+$fUn = (RunAnalyze (MonthDoc 'untrusted' '2026-10-01' '2026-10-31' 30 31)).facts
+A ((CavIds $fUn) -notcontains 'calendar-length') "MCA2 no calendar-length on an untrusted basis"
+$fOld = (RunAnalyze (MonthDoc 'computed' '2026-10-02' '2026-10-31' 30 $null)).facts
+A ((CavIds $fOld) -notcontains 'calendar-length') "MCA2 an extraction without previousLengthDays gets no calendar-length"
+# seasonality for a STATIC full month with periodResolved, once
+$sea = Cav $fCL 'seasonality'
+A ($null -ne $sea) "MCA3 seasonality fires for a STATIC full month when periodResolved is adjacent"
+A ($sea.text -like 'Comparison is 2026-11-01..2026-11-30 vs 2026-10-01..2026-10-31, an adjacent month-over-month.*') "MCA3 seasonality keeps its text shape (adjacent month-over-month)"
+A (@(CavIds $fCL | Where-Object { $_ -eq 'seasonality' }).Count -eq 1 -and @(CavIds $fCL).Count -eq 2) "MCA3 exactly seasonality + calendar-length, nothing else"
+$fRel = (RunAnalyze (MonthDoc 'computed' '2026-10-01' '2026-10-31' 30 31 -Relative)).facts
+A (@(CavIds $fRel | Where-Object { $_ -eq 'seasonality' }).Count -eq 1) "MCA3 a RELATIVE month with periodResolved gets seasonality once, not twice"
+$fNoRes = (RunAnalyze (MonthDoc 'computed' $null $null 0 0 -NoResolved)).facts
+A (@(CavIds $fNoRes).Count -eq 0) "MCA3 a STATIC primary without periodResolved still gets no seasonality caveat"
+A (@(CavIds $fUn).Count -eq 0) "MCA3 untrusted (no comparison shown) => no caveats at all"
+# pure units
+$prU = [pscustomobject]@{ current=[pscustomobject]@{start='2026-07-01';end='2026-09-30'}; previous=[pscustomobject]@{start='2026-04-01';end='2026-06-30'}; currentLengthDays=92; previousLengthDays=91 }
+$cu = @(Get-ComparisonCaveats $true ([pscustomobject]@{ primary=[pscustomobject]@{ type='STATIC' } }) $prU 'computed' 'L')
+A ($cu.Count -eq 2 -and $cu[0].id -eq 'seasonality' -and $cu[0].text -match 'adjacent quarter-over-quarter' -and $cu[1].text -match '1 day more') "MCA4 a STATIC quarter: quarter-over-quarter seasonality, calendar-length says 1 day more"
+A (@(Get-ComparisonCaveats $false $null $prU 'computed' 'L').Count -eq 0) "MCA4 no comparison in the report => no caveats"
+A (@(Get-ComparisonCaveats $true $null $prU 'untrusted' 'L' | Where-Object { $_.id -eq 'calendar-length' }).Count -eq 0) "MCA4 untrusted => no calendar-length even with a comparison"
+$prGap = [pscustomobject]@{ current=[pscustomobject]@{start='2026-11-01';end='2026-11-30'}; previous=[pscustomobject]@{start='2025-11-01';end='2025-11-30'}; currentLengthDays=30; previousLengthDays=30 }
+A (@(Get-ComparisonCaveats $true ([pscustomobject]@{ primary=[pscustomobject]@{ type='STATIC' } }) $prGap 'computed' 'L').Count -eq 0) "MCA4 a non-adjacent previous window (year-over-year) gets no seasonality caveat"
+A ((Get-WindowUnit ([pscustomobject]@{ current=[pscustomobject]@{start='2026-11-02';end='2026-11-08'} })) -eq 'week' -and (Get-WindowUnit ([pscustomobject]@{ current=[pscustomobject]@{start='2026-11-03';end='2026-11-20'} })) -eq 'period') "MCA4 window unit: 7 days = week, anything else = period"
 
 # ---- ANLZ-aUniformLattice-10: the discrepancy layer obeys the D5 gate too ----------------------
 # Two widgets over the SAME metric and the SAME dimension signature, agreeing on current and
@@ -1782,7 +1836,7 @@ $sd5 = Get-ScopeDisclosure $canonOk $m9 617 'Google Ads' 'Impressions' 'currency
 A ($null -eq $sd5.scope.canonicalTotal) "ANLZ-9 AC6 a unit/currency basis mismatch takes the undisclosed path"
 
 # AC9: exactly one marker moved.
-A ($f9a.meta.factsVersion -eq 4 -and $f9a.meta.canonicalVersion -eq 4 -and $f9a.meta.matrixVersion -eq 2) "ANLZ-9 AC9 factsVersion=4, canonical and matrix unchanged"
+A ($f9a.meta.factsVersion -eq 5 -and $f9a.meta.canonicalVersion -eq 4 -and $f9a.meta.matrixVersion -eq 2) "ANLZ-9 AC9 factsVersion=5 (EXTR-aPrevPass-1 moved it from 4), canonical and matrix unchanged"
 
 # Row-LabelFull unit coverage: the fallback path when every value is a sentinel.
 A ((Row-LabelFull (NRow 'data' ([ordered]@{A='(group)';B='All'}) @{})) -eq '(group)') "ANLZ-9 D3 an all-sentinel row falls back to Row-Label rather than emitting empty"
@@ -1812,6 +1866,146 @@ $rbc2 = RunAnalyze (MkDoc @( (DW 'w-bc2' 'google-adwords' 'Google Ads' @() $bcMe
 $fbc2 = GetFind $rbc2.facts 'ANOM_BUDGET_CONSTRAINED'
 A ($null -ne $fbc2 -and $fbc2.statement -eq 'Google Ads is budget-constrained: 45.4% of impressions lost to budget') "BUDGET-IS e2e: no plain Search IS => parenthetical omitted (got '$($fbc2.statement)')"
 A ($null -ne $fbc2 -and -not ($fbc2.evidence.PSObject.Properties.Name -contains 'impressionShare')) "BUDGET-IS e2e: no plain Search IS => no impressionShare evidence"
+
+# ---- EXTR-aPrevPass-1: rows that exist only in the previous window ------------------------------
+Write-Host "== EXTR-aPrevPass-1: previous-only rows (ANOM_PREVIOUS_ONLY, breakdown shape, divergence, previousPass) =="
+# A previous-only row as the extractor writes it: previousOnly=$true, current 0 (additive) or $null.
+function PoRw($label,$dimName,$mv){ $r=Rw 'data' $label $dimName $mv; $r | Add-Member -NotePropertyName previousOnly -NotePropertyValue $true -Force; return $r }
+function PoWgt($totCur,$totPrev,$poPrev,[switch]$NullCur){
+  $poCur = $(if($NullCur){ $null } else { 0 })
+  Wgt 'google-adwords' 'Google Ads' 'Conversion action' @((Met 'Conversions' 'google-adwords:conversions')) @(
+    (Rw 'total' $null 'Conversion action' @{Conversions=@($totCur,$totPrev)}),
+    (Rw 'data' 'Calls' 'Conversion action' @{Conversions=@($totCur,($totPrev-$poPrev))}),
+    (PoRw 'Directions' 'Conversion action' @{Conversions=@($poCur,$poPrev)}))
+}
+function PoFind($fs){ ,@($fs | Where-Object { $_.ruleId -eq 'ANOM_PREVIOUS_ONLY' }) }   # unary comma: a findings record is an ordered dict, which [0] would index by key position
+# severity on the RAW ratio: 46/1000 = 4.6% rounds to 5 for display but is info; 50/1000 = 5.0% is major
+$po46 = PoFind (Get-BreakdownFindings (PoWgt 1000 1000 46))
+A ($po46.Count -eq 1 -and $po46[0].severity -eq 'info') "PO-SEV 4.6% of the previous total is info (raw ratio, not the rounded 5) (got $($po46[0].severity))"
+A ($po46[0].statement -match " - 5% of the previous period's Conversions" -and $po46[0].evidence.previousShare -eq '5%') "PO-SEV the share is rounded only for display (5%)"
+$po50 = PoFind (Get-BreakdownFindings (PoWgt 1000 1000 50))
+A ($po50.Count -eq 1 -and $po50[0].severity -eq 'major') "PO-SEV 5.0% of the previous total is major"
+$po45 = PoFind (Get-BreakdownFindings (PoWgt 1000 1000 45))
+A ($po45[0].severity -eq 'info') "PO-SEV 4.5% is info"
+# under 1%: wording, and no previousShare evidence
+$po04 = PoFind (Get-BreakdownFindings (PoWgt 1000 1000 4))
+A ($po04[0].severity -eq 'info' -and $po04[0].statement -match " - under 1% of the previous period's Conversions") "PO-U1 0.4% reads 'under 1%' and is info (got: $($po04[0].statement))"
+A (-not ($po04[0].evidence.Contains('previousShare'))) "PO-U1 no previousShare evidence under 1%"
+# unknown share: no previous total -> major, and no share is invented
+$wUnk = PoWgt 1000 1000 300
+$wUnk.rows[0].metrics.Conversions.compare = $null
+$poUnk = PoFind (Get-BreakdownFindings $wUnk)
+A ($poUnk.Count -eq 1 -and $poUnk[0].severity -eq 'major') "PO-UNK no previous total => major (fail closed)"
+A ($poUnk[0].statement -match 'share of that total is unknown' -and $poUnk[0].statement -notmatch '\d+%') "PO-UNK the statement says the share is unknown and carries no percent (got: $($poUnk[0].statement))"
+A (-not ($poUnk[0].evidence.Contains('previousShare')) -and $poUnk[0].evidence.previous -eq '300') "PO-UNK evidence keeps the previous value only"
+$wZero = PoWgt 1000 0 0
+$wZero.rows[2].metrics.Conversions.compare = 300
+A ((PoFind (Get-BreakdownFindings $wZero))[0].severity -eq 'major') "PO-UNK a previous total of 0 is unknown too => major"
+# current $null (a metric the extractor's additive mirror does not count): still reported, never skipped
+$poNull = PoFind (Get-BreakdownFindings (PoWgt 1000 1000 300 -NullCur))
+A ($poNull.Count -eq 1 -and $poNull[0].severity -eq 'major' -and $poNull[0].statement -match "'Directions' appears only in the previous period") "PO-NULL a previous-only row with current `$null still emits ANOM_PREVIOUS_ONLY"
+# a previous-only row is never also PAUSED / NEW
+$fPo = Get-BreakdownFindings (PoWgt 1000 1000 300)
+A (-not (HasRule $fPo 'ANOM_PAUSED') -and -not (HasRule $fPo 'ANOM_NEW')) "PO a previous-only row (current 0) is not also reported as paused"
+# divergence: the incident shape (total 100 vs 615.59, Directions 0 vs 517 previous-only). Against the
+# raw total (-83.8%) Calls (+1.4%) "diverged"; against the total excluding Directions (+1.4%) it does not.
+$wInc = Wgt 'google-adwords' 'Google Ads' 'Conversion action' @((Met 'Conversions' 'google-adwords:conversions')) @(
+  (Rw 'total' $null 'Conversion action' @{Conversions=@(100,615.59)}),
+  (Rw 'data' 'Calls' 'Conversion action' @{Conversions=@(100,98.59)}),
+  (PoRw 'Directions' 'Conversion action' @{Conversions=@(0,517)}))
+$fInc = Get-BreakdownFindings $wInc
+A (-not (HasRule $fInc 'ANOM_SEGMENT_DIVERGENCE')) "PO-DIV a surviving row does not 'diverge' from a total polluted by a previous-only row"
+A ((PoFind $fInc)[0].severity -eq 'major' -and (PoFind $fInc)[0].statement -match ' - 84% of the previous period') "PO-DIV the incident row itself is a major ANOM_PREVIOUS_ONLY at 84%"
+# a real divergence is still found, measured against the adjusted total and saying so
+$wDiv = Wgt 'google-adwords' 'Google Ads' 'Conversion action' @((Met 'Conversions' 'google-adwords:conversions')) @(
+  (Rw 'total' $null 'Conversion action' @{Conversions=@(120,610)}),
+  (Rw 'data' 'Calls' 'Conversion action' @{Conversions=@(100,50)}),
+  (Rw 'data' 'Forms' 'Conversion action' @{Conversions=@(20,60)}),
+  (PoRw 'Directions' 'Conversion action' @{Conversions=@(0,500)}))
+$dv = @((Get-BreakdownFindings $wDiv) | Where-Object { $_.ruleId -eq 'ANOM_SEGMENT_DIVERGENCE' })
+A ($dv.Count -eq 2) "PO-DIV real divergences are still reported against the adjusted total (got $($dv.Count))"
+A ($dv[0].statement -match 'vs the Conversions total excluding rows that exist only in the previous period \+9\.1%' -and $dv[0].evidence.totalDelta -eq '+9.1%') "PO-DIV the total delta excludes the previous-only rows (120 vs 110) and the statement says so (got: $($dv[0].statement))"
+# no previous-only rows: divergence statement unchanged
+A ((@((Get-BreakdownFindings $segd) | Where-Object { $_.ruleId -eq 'ANOM_SEGMENT_DIVERGENCE' })[0]).statement -match 'vs the Conv total [-+]') "PO-DIV without previous-only rows the wording is unchanged"
+# a previous-only row without a readable previous primary value: the adjustment is unknown => no divergence
+$wSkip = Wgt 'google-adwords' 'Google Ads' 'Conversion action' @((Met 'Conversions' 'google-adwords:conversions')) @(
+  (Rw 'total' $null 'Conversion action' @{Conversions=@(120,610)}),
+  (Rw 'data' 'Calls' 'Conversion action' @{Conversions=@(100,50)}),
+  (Rw 'data' 'Forms' 'Conversion action' @{Conversions=@(20,60)}),
+  (PoRw 'Directions' 'Conversion action' @{Conversions=@($null,$null)}))
+A (-not (HasRule (Get-BreakdownFindings $wSkip) 'ANOM_SEGMENT_DIVERGENCE')) "PO-DIV divergence is skipped when a previous-only row's previous value is unknown"
+# scope: the previous-window disclosure (widget previous total vs the account previous total)
+$poCanon = [ordered]@{ 'google-adwords' = [ordered]@{ metrics=[ordered]@{ 'google-adwords:conversions'=[ordered]@{ current=500; previous=992.9; unit=$null; currency='USD' } } } }
+$poSc = PoFind (Get-BreakdownFindings $wInc $null $poCanon)
+A ($poSc[0].statement -match " - 84% of the previous period's Conversions - within a 62% subset of Google Ads previous-period Conversions; check whether") "PO-SCOPE the statement carries the previous-window scope clause (got: $($poSc[0].statement))"
+A ($poSc[0].scope.window -eq 'previous' -and $poSc[0].scope.sharePct -eq 62 -and $poSc[0].scope.canonicalTotal -eq 992.9) "PO-SCOPE scope records the previous window and its totals"
+$poCanonFull = [ordered]@{ 'google-adwords' = [ordered]@{ metrics=[ordered]@{ 'google-adwords:conversions'=[ordered]@{ current=100; previous=615.59; unit=$null; currency='USD' } } } }
+$poFull = PoFind (Get-BreakdownFindings $wInc $null $poCanonFull)
+A ($poFull[0].statement -notmatch 'subset|against a widget total') "PO-SCOPE a full-scope previous window gets no clause"
+$sdPv = Get-ScopeDisclosure $poCanon (Met 'Conversions' 'google-adwords:conversions') 2000 'Google Ads' 'Conversions' $null 'USD' 'previous'
+A ($sdPv.clause -eq ' - against a widget total 2x the account previous-period Conversions') "PO-SCOPE over-scope previous clause (got '$($sdPv.clause)')"
+A ((Get-ScopeDisclosure $poCanon (Met 'Conversions' 'google-adwords:conversions') $null 'Google Ads' 'Conversions' $null 'USD' 'previous').clause -eq '') "PO-SCOPE no previous widget total => no clause (never a 0% subset)"
+# Get-Breakdown: previous-only rows publish no current display / delta, are non-comparative, and sit
+# outside rowCount/shown
+$wBd = Wgt 'google-adwords' 'Google Ads' 'Conversion action' @((Met 'Conversions' 'google-adwords:conversions'),(Met 'CTR' 'google-adwords:ctr' 'fraction')) @(
+  (Rw 'total' $null 'Conversion action' @{Conversions=@(100,615.59);CTR=@(0.04,0.05)}),
+  (Rw 'data' 'Calls' 'Conversion action' @{Conversions=@(100,98.59);CTR=@(0.04,0.03)}),
+  (PoRw 'Directions' 'Conversion action' @{Conversions=@(0,517);CTR=@($null,0.06)}))
+$bdPo = Get-Breakdown $wBd 20 $null
+$rPo = @($bdPo.rows | Where-Object { $_.label -eq 'Directions' })[0]
+$rCalls = @($bdPo.rows | Where-Object { $_.label -eq 'Calls' })[0]
+A ($null -ne $rPo -and $rPo.previousOnly -eq $true -and -not $rCalls.Contains('previousOnly')) "PO-BD the previous-only row is marked previousOnly (and only it)"
+$cPo = $rPo.values.Conversions
+A (-not $cPo.Contains('display') -and -not $cPo.Contains('delta')) "PO-BD no current display and no delta on a previous-only cell (was '0' and '-100.0%')"
+A ($cPo.hasComparison -eq $false -and $cPo.displayPrevious -eq '517' -and $cPo.type -eq 'number') "PO-BD hasComparison false, displayPrevious kept traceable"
+A ($rPo.values.CTR.displayPrevious -eq '6.0%' -and -not $rPo.values.CTR.Contains('display')) "PO-BD a non-additive metric (current `$null) keeps its previous display too"
+A ($rCalls.values.Conversions.display -eq '100' -and $rCalls.values.Conversions.delta -eq '+1.4%' -and $rCalls.values.Conversions.hasComparison -eq $true) "PO-BD an ordinary row is unchanged"
+A ($bdPo.rowCount -eq 1 -and $bdPo.shown -eq 1 -and $bdPo.previousOnlyRows -eq 1 -and $bdPo.previousOnlyShown -eq 1 -and @($bdPo.rows).Count -eq 2) "PO-BD rowCount/shown count current rows only; previous-only rows counted apart"
+A (@($bdPo.Keys) -join ',' -eq 'widgetId,dimensions,metricNames,metricIds,rowCount,shown,previousOnlyRows,previousOnlyShown,rowKeyBasis,valuesByIdScope,rows,note') "PO-BD the two counts sit beside shown (got $(@($bdPo.Keys) -join ','))"
+A ($bdPo.note -match '1 of 1 row\(s\) that exist only in the previous period' -and $bdPo.note -notmatch 'showing top') "PO-BD the note names the previous-only rows, not a truncation (got '$($bdPo.note)')"
+A (-not (Get-Breakdown $segd 20 $null).Contains('previousOnlyRows')) "PO-BD a widget without previous-only rows keeps its pinned key set"
+# collided display names: valuesById gets the same previous-only treatment
+$wCol = Wgt 'google-adwords' 'Google Ads' 'Conversion action' @((MetCk 'Conv' 'google-adwords:conversions' 'Conv'),(MetCk 'Conv' 'google-adwords:all_conversions' 'Conv#2')) @(
+  (CkRow 'total' $null 'Conversion action' ([ordered]@{'Conv'=@(100,600);'Conv#2'=@(110,620)})),
+  (CkRow 'data' 'Calls' 'Conversion action' ([ordered]@{'Conv'=@(100,100);'Conv#2'=@(110,105)})))
+$poColRow = CkRow 'data' 'Directions' 'Conversion action' ([ordered]@{'Conv'=@(0,500);'Conv#2'=@(0,515)})
+$poColRow | Add-Member -NotePropertyName previousOnly -NotePropertyValue $true -Force
+$wCol.rows = @($wCol.rows) + @($poColRow)
+$bdCol = Get-Breakdown $wCol 20 $null
+$rCol = @($bdCol.rows | Where-Object { $_.label -eq 'Directions' })[0]
+$cb = $rCol.valuesById['google-adwords:all_conversions']
+A ($null -ne $cb -and -not $cb.Contains('display') -and -not $cb.Contains('delta') -and $cb.hasComparison -eq $false -and $cb.displayPrevious -eq '515') "PO-BD valuesById cells of a previous-only row: previous only, non-comparative"
+# e2e: the facts carry the shaped row (force-included by the finding), the finding, and previousPass
+$poDocW = @(
+  (DW 'w-kpi' 'google-adwords' 'Google Ads' @() @((Met 'Conversions' 'google-adwords:conversions')) @((KRow @{Conversions=(Cell 100 615.59)}))),
+  (DW 'w-act' 'google-adwords' 'Google Ads' @('Conversion action') @((Met 'Conversions' 'google-adwords:conversions')) @(
+    (DRow 'total' $null 'Conversion action' @{Conversions=(Cell 100 615.59)}),
+    (DRow 'data' 'Calls' 'Conversion action' @{Conversions=(Cell 100 98.59)}),
+    (DRow 'data' 'Local actions - Directions' 'Conversion action' @{Conversions=(Cell 0 517)}))))
+$poDocW[1].rows[2] | Add-Member -NotePropertyName previousOnly -NotePropertyValue $true -Force
+$poDoc = MkDoc $poDocW
+$poDoc.meta | Add-Member -NotePropertyName previousPass -NotePropertyValue ([pscustomobject]@{ state='ok'; rowsAdded=1; widgetsWithMismatch=@('w-x'); widgetsNotChecked=@() }) -Force
+$rPoE = RunAnalyze $poDoc
+$fPoE = GetFind $rPoE.facts 'ANOM_PREVIOUS_ONLY'
+A ($null -ne $fPoE -and $fPoE.severity -eq 'major' -and $fPoE.fid -eq 'ANOM_PREVIOUS_ONLY#1') "PO-E2E the run emits a major ANOM_PREVIOUS_ONLY with a fid"
+A (-not (HasFind $rPoE.facts 'ANOM_SEGMENT_DIVERGENCE')) "PO-E2E no divergence from the polluted total"
+$bdE = @((Plat $rPoE.facts 'google-adwords').breakdowns | Where-Object { $_.widgetId -eq 'w-act' })[0]
+$rowE = @($bdE.rows | Where-Object { $_.label -eq 'Local actions - Directions' })[0]
+A ($null -ne $rowE -and $rowE.previousOnly -eq $true -and -not ($rowE.values.Conversions.PSObject.Properties.Name -contains 'display') -and -not ($rowE.values.Conversions.PSObject.Properties.Name -contains 'delta')) "PO-E2E the published row is previous-only shaped (no display, no delta)"
+A ($rowE.values.Conversions.hasComparison -eq $false -and $rowE.values.Conversions.displayPrevious -eq '517' -and $bdE.rowCount -eq 1 -and $bdE.previousOnlyRows -eq 1) "PO-E2E published cell non-comparative, row outside rowCount"
+A ($rPoE.facts.meta.previousPass.state -eq 'ok' -and $rPoE.facts.meta.previousPass.rowsAdded -eq 1 -and @($rPoE.facts.meta.previousPass.widgetsWithMismatch) -join ',' -eq 'w-x' -and @($rPoE.facts.meta.previousPass.widgetsNotChecked).Count -eq 0) "PO-E2E meta.previousPass is copied into the facts"
+$rPoAbs = RunAnalyze (MkDoc @( (DW 'w-k' 'google-adwords' 'Google Ads' @() @((Met 'Clicks' 'google-adwords:clicks')) @((KRow @{Clicks=(Cell 100 80)}))) ))
+A ($rPoAbs.facts.meta.previousPass.state -eq 'absent' -and @($rPoAbs.facts.meta.previousPass.PSObject.Properties.Name).Count -eq 1) "PO-E2E an extraction without previousPass reads state 'absent'"
+# calendar-length/seasonality: a whole year against the year before gets no seasonality caveat
+A ((Get-WindowUnit ([pscustomobject]@{ current=[pscustomobject]@{start='2025-01-01';end='2025-12-31'} })) -eq 'year') "YEAR a calendar year is unit 'year'"
+A ((Get-WindowUnit ([pscustomobject]@{ current=[pscustomobject]@{start='2025-12-08';end='2026-12-07'} })) -eq 'year') "YEAR a rolling year is unit 'year'"
+A ((Get-WindowUnit ([pscustomobject]@{ current=[pscustomobject]@{start='2026-01-01';end='2026-01-31'} })) -eq 'month') "YEAR a January is still a month"
+$prYr = [pscustomobject]@{ current=[pscustomobject]@{start='2025-01-01';end='2025-12-31'}; previous=[pscustomobject]@{start='2024-01-01';end='2024-12-31'}; currentLengthDays=365; previousLengthDays=366 }
+$cuYr = @(Get-ComparisonCaveats $true ([pscustomobject]@{ primary=[pscustomobject]@{ type='STATIC' } }) $prYr 'computed' 'L')
+A (@($cuYr | Where-Object { $_.id -eq 'seasonality' }).Count -eq 0) "YEAR year-over-year (adjacent years) gets no seasonality caveat"
+A (@($cuYr | Where-Object { $_.id -eq 'calendar-length' }).Count -eq 1 -and $cuYr[0].text -match '1 day fewer') "YEAR the calendar-length caveat still fires (365 vs leap 366)"
+$cuYrEq = @(Get-ComparisonCaveats $true ([pscustomobject]@{ primary=[pscustomobject]@{ type='STATIC' } }) ([pscustomobject]@{ current=[pscustomobject]@{start='2026-01-01';end='2026-12-31'}; previous=[pscustomobject]@{start='2025-01-01';end='2025-12-31'}; currentLengthDays=365; previousLengthDays=365 }) 'computed' 'L')
+A ($cuYrEq.Count -eq 0) "YEAR equal-length years: no caveats at all"
 
 Write-Host ""
 Write-Host ("RESULT: {0} passed, {1} failed" -f $pass,$fail) -ForegroundColor $(if($fail){'Red'}else{'Green'})

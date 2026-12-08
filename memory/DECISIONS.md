@@ -10,6 +10,8 @@ a note; never rewrite a row. Detail lives under `builds/<slug>/`.
 - EXTR-aPatientHarvest-1 · Ws-Recv abandoned its pending ReceiveAsync on a timed-out slice, so the extractor never saw Swydo's kind:3 RESOLVED/REJECTED verdict and blind-slept instead → [spec](builds/aPatientHarvest/spec/2026-08-04-spec-aPatientHarvest-1.md)
 - EXTR-aStrictSchema-1 - Swydo dropped socketId from Widget.fields; PS 5.1 hid the 400 so every widget timed out. Query fixed; a validation error now ends the run with Swydo's message -> [spec](builds/aStrictSchema/spec/2026-10-06-spec-aStrictSchema-1.md)
 - EXTR-aUniformLattice-1 - the previous-period column came from the dashboard's saved compare selector, unrecorded and volatile; the extractor now computes, passes and records the window -> [proven periods](builds/aUniformLattice/spec/2026-08-05-spec-EXTR-aUniformLattice-1.md)
+- EXTR-aPrevPass-1 - a row present only in the previous period was invisible (Rentex lost 517 of 615.59 October conversions); the extractor now pulls the previous window itself and merges such rows into complete tables -> [spec](builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-1.md)
+- EXTR-aPrevPass-2 - a one-calendar-month report compares against the whole previous calendar month (proven, else same-length fallback); -Period YYYY-MM pins the month whatever the dashboard saved -> [spec](builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-1.md)
 
 ## analysis
 
@@ -33,6 +35,7 @@ a note; never rewrite a row. Detail lives under `builds/<slug>/`.
 - ANLZ-aModeledGap-2 - the closer traces heading text and rejects comments that span lines; a small-count phrase rule was built, reviewed and withdrawn rather than shipped half-working -> [spec](builds/aModeledGap/spec/2026-11-12-spec-aModeledGap-2.md)
 - ANLZ-aDerivedMetric-1 - a figure the dashboard does not report is computed by a tool from reported components; filtered values come only from reconciling breakdown rows, and request text is never citable -> [spec](builds/aDerivedMetric/spec/2026-11-12-spec-aDerivedMetric-1.md)
 - ANLZ-aModeledGap-8 - one definition in `Split-Sections`: the title is the first heading when level 1; a Recommendations section is opened by a heading that STARTS with "Recommendation(s)" and includes its sub-sections -> [spec](builds/aModeledGap/spec/2026-11-12-spec-aModeledGap-3.md)
+- ANLZ-aPrevPass-1 - previous-only rows carry no current figure or change (factsVersion 4->5) and raise ANOM_PREVIOUS_ONLY (major at >=5% of that table's previous total, scoped); shares never back a comparative claim in the closer -> [spec](builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-1.md)
 
 ## trend
 
@@ -53,3 +56,5 @@ a note; never rewrite a row. Detail lives under `builds/<slug>/`.
 - ORCH-aLucidCounsel-1 · the report is advice, not an inventory: a worksheet (`skill/analysis-playbook.md`) precedes the draft, a reasoning review precedes the closer, only findings that carry the argument are written → [spec](builds/aLucidCounsel/spec/2026-11-12-spec-aLucidCounsel-1.md)
 - ORCH-aLucidCounsel-1 rev-2 · build review (3 reviewers, 3 verifiers, 1 adjudicator) folded in before landing; landed with no default-OFF flag, a recorded deviation (instruction text only, owner asked for the default) → [review](builds/aLucidCounsel/reviews/2026-11-12-review-aLucidCounsel-2.md)
 - ORCH-aLucidCounsel-1 rev-3 · owner correction: each platform section opens with a required "Key numbers" list of main headline metrics (as before the unit); it is the only metric list, the narrative stays argument-only → [spec](builds/aLucidCounsel/spec/2026-11-12-spec-aLucidCounsel-1.md)
+- ORCH-aPrevPass-1 - every report reads a per-client context trail (earlier recommendations, known data issues, corrections) behind a blocking gate that backfills it from delivered reports; owner notes never back a comparison -> [spec](builds/aPrevPass/spec/2026-12-08-spec-aPrevPass-2.md)
+

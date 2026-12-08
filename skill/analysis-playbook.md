@@ -18,6 +18,9 @@ accurate. The report is an analyst advising a client on how to run their account
 - **Every point lands somewhere.** An observation leads to a recommendation, a decision the client
   must make, or an explicit "no action, and here is why".
 - It is one argument in one voice, read top to bottom. It is not a list of findings.
+- **Deep analysis, short report.** The client reads it in two to three minutes (template, "What the
+  report is for"). Do the full work here, in the worksheet: rivals, confidence, the account-team
+  questions, what we will watch. The report carries only the conclusions that matter and the actions.
 
 A useful test for any paragraph outside "Key numbers": could the client have written it themselves from the dashboard?
 If yes, it is description. Add the interpretation or cut it.
@@ -33,11 +36,13 @@ If yes, it is description. Add the interpretation or cut it.
 - Shares and "N of M" figures exist only inside findings. Quote them from the finding; never work
   out a share from two cells.
 - Never infer a tracking outage or a data problem from a number that merely moved. A gap exists only
-  when the facts or a client note declare it.
+  when the facts or an owner note declare it.
 - Respect `meta.compareBasis`, `hasComparison`, `confidence: low`, neutral `direction`, and every
   scope clause on a row finding. A caveat on an input is a caveat on every conclusion built on it.
-- Client notes (`meta.annotations`) are context. They may shape which questions you ask; they are
-  never cited as the cause of a movement.
+- Owner notes (`meta.annotations`) and what the user tells you are internal briefing. A recorded
+  account change (launch, pause, product switch, budget split, fix) is a known fact and may explain
+  a movement it lines up with, but the size of the movement is still argued from the facts. Never
+  quote or name them in the report.
 - Certainty follows the voice profile and the evidence. Say what the data shows, what it suggests,
   and what it cannot tell us, and keep those three apart.
 
@@ -58,6 +63,15 @@ Write this down first, in a few lines. It frames everything else.
   known, write "no target known": the report then says that performance is judged only against the
   previous period, and the target is the first item under "What we need from you".
 - **What the client told us.** Notes, declared outages, decisions, requests.
+- **What earlier reports said (the context trail, SKILL.md step 2c).** The open recommendations, the
+  known data issues and the corrections an analyst made to earlier drafts. A previous period with a
+  known issue (a tracking outage, a conversion action counted then and excluded now, a reconciled
+  overspend) is not a clean baseline: every comparison against it is read through that issue first.
+  A movement that the trail already explains (outage recovery, a definition change) is not growth or
+  decline, and the report must not present it as such.
+- **What exists only in one period.** `ANOM_PREVIOUS_ONLY` findings are rows the previous period had
+  and this period does not (the extractor's separate previous-period pull finds them). A major one
+  means the account total changed what it counts: explain it before any movement in that total.
 - **What the data cannot support this period.** The comparison basis, major gaps and discrepancies,
   metrics with no account total, missing conversion value.
 - **The one-sentence account model.** For example: "A brand-defence search account whose conversion
@@ -168,10 +182,18 @@ Every recommendation is a piece of advice a client could act on or approve today
   finding: confirm downstream lead quality before acting), and what could go wrong.
 - **Owner**: us (the account team) or the client.
 - **Priority**: order by impact on the client's business first, then by confidence, then by effort.
-  Three to six recommendations that matter beat ten that do not; a quiet period may have fewer.
+  Three to five recommendations that matter beat ten that do not; a quiet period may have fewer.
 
 Also collect: **decisions and information we need from the client**, and **what we will watch next
 period**. No recommendation without an insight behind it. No insight without a consequence.
+
+**Follow up the earlier recommendations first.** For each open recommendation in the context trail,
+decide from the facts whether it was done, partly done, not done, overtaken by events, or has no
+evidence yet, and what this period's data says about its effect. A recommendation repeated month
+after month without follow-up is a failure of the report, not of the client. A new recommendation
+that contradicts an earlier one says so and why. When an earlier recommendation asked for something
+to be reported every period (for example cost per lead both with and without a soft action), this
+report does it (request the derived figure in step 2a).
 
 ## Step F. The analysis worksheet
 
@@ -186,6 +208,12 @@ FROM it. An analyst subagent in a fan-out writes no file: it returns these secti
 
 ## Account model
 <Step A, 4-8 lines, including objective and target, ending with the one-sentence account model>
+
+## Follow-up on earlier recommendations
+- <period#R<n>>: done | partly | not done | superseded | no evidence yet - <the facts that show it, and what it means now>
+
+## Known data issues carried forward
+- <issue from the trail, the period it affects, and which comparisons it limits this period>
 
 ## Insights (in order of importance to the client)
 ### I1. <the claim, as one sentence a client would understand>
@@ -220,7 +248,7 @@ FROM it. An analyst subagent in a fan-out writes no file: it returns these secti
 ```
 
 Every display string in the worksheet is copied from the facts. The worksheet is where you catch a
-weak argument cheaply, before it is dressed up as prose. Every insight in it appears in the report;
+weak argument cheaply, before it is dressed up as prose. Every insight in it appears in the report unless marked `worksheet only` (cut for length);
 delete the ones that do not survive.
 
 ## Lenses by category
@@ -303,13 +331,19 @@ Each of these has appeared in a real draft or was raised in review of one.
   entities (rows with no previous value), a bidding change, budget exhaustion and seasonality are
   rivals for most price and volume stories. Name the ones the data raises, say which way the facts
   lean, and what would settle the ones still open.
+- **Recovery read as growth.** A metric that rises after a month the trail records as under-counted
+  (an outage, a broken tag) has recovered, not grown. A total that falls after a month that counted
+  an action this month excludes has changed definition, not collapsed. Check the trail and the
+  `ANOM_PREVIOUS_ONLY` findings before calling any change against the previous period a result.
+- **A report that forgets its own advice.** Every open recommendation in the trail gets a follow-up
+  line; a figure an earlier report promised to keep reporting is reported.
 - **Two sections telling different stories.** The narrative, the Estimates section and the
   Recommendations must agree. If the narrative doubts an input, every estimate built on that input
   says so on its own line.
 - **Promises in recommendations.** State the expected direction and the risk; never "no loss" or a
   level the data has never shown. Prefer a reversible first step, and say that it is one.
 - **Tool language in client prose.** A finding's statement is the source of its figures, not a
-  sentence to paste. Write "desktop", "search partner sites", "the two dashboard views" and the
+  sentence to paste. Write "desktop", "search partner sites", "the two campaign breakdowns" and the
   period in words; keep internal labels, ids and widget names out.
 
 ## Before you write: the five-line check

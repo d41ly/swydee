@@ -266,6 +266,22 @@ Refused (NewFacts) '{ "id": "a", "label": "x", "op": "ratio", "format": "number"
 Refused (NewFacts) '{ "id": "a", "label": "x", "op": "ratio", "decimals": 0, "terms": [ { "metric": "Cost" }, { "metric": "Clicks" } ] }' 'decimals applies only' 'refuse: decimals on a currency result'
 $fTrunc = NewFacts; $fTrunc.platforms[0].breakdowns[0].rowCount = 5
 Refused $fTrunc $script:ReqCpl 'truncated' 'refuse: truncated breakdown cannot be summed'
+# EXTR-aPrevPass-1 / factsVersion 5: a row that exists only in the previous period sits in rows[] with no
+# current display, counted apart (previousOnlyRows / previousOnlyShown). The breakdown is still complete.
+$fPo = NewFacts
+$fPo.platforms[0].breakdowns = @($fPo.platforms[0].breakdowns[0])
+$bdPo = $fPo.platforms[0].breakdowns[0]
+$bdPo.rowCount = 2; $bdPo.shown = 2
+$bdPo | Add-Member -NotePropertyName previousOnlyRows -NotePropertyValue 1
+$bdPo | Add-Member -NotePropertyName previousOnlyShown -NotePropertyValue 1
+$rowPo = $bdPo.rows[0]; $rowPo | Add-Member -NotePropertyName previousOnly -NotePropertyValue $true
+$rowPo.values.Conversions = [pscustomobject]@{ type='number'; hasComparison=$false; displayPrevious='380' }
+$fPo.platforms[0].headline.'g:conv'.current = 100.4; $fPo.platforms[0].headline.'g:conv'.displayCurrent = '100.4'; $fPo.platforms[0].headline.'g:conv'.canonical.display = '100.4'
+$fPo.meta.factsVersion = 5
+$ePo = Resolve-DmRequest $fPo (NewReq $script:ReqCpl)
+Ok (([string]$ePo.status -eq 'resolved') -and ((@($ePo.reasons) -join ' ') -notmatch 'truncated')) "a previous-only row does not make the breakdown look truncated (status=$($ePo.status); reasons=$(@($ePo.reasons) -join ' | '))"
+$fPo2 = $fPo | ConvertTo-Json -Depth 30 | ConvertFrom-Json; $fPo2.platforms[0].breakdowns[0].previousOnlyRows = 2
+Refused $fPo2 $script:ReqCpl 'truncated' 'refuse: a previous-only row that is counted but not shown is still truncation'
 $fNoPart = NewFacts; (Rows $fNoPart)[0].values.Conversions.display = '250'
 Refused $fNoPart $script:ReqCpl 'do not reconcile with the account Conversions for the current period' 'refuse: rows that do not partition the account figure'
 # whole-number rows are exact: one unit off is NOT within tolerance any more

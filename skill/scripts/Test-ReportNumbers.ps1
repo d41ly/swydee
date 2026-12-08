@@ -184,14 +184,72 @@ function Add-Candidate($list,$disp,$hasCmp,$explicitType){
 function Add-StringNumbers($list,$str){
   # Numbers pulled from a finding's statement/evidence prose. hasComparison=$true (never trips the
   # comparison guard - these are computed facts, and the guard is for headline/breakdown cells).
+  # Share-type numbers are the exception: Add-FindingNumbers routes them through Add-ShareNumber.
   foreach($t in @(Get-MeasureTokens $str)){
     [void]$list.Add([ordered]@{ value=$t.value; type=$t.type; hasComparison=$true; ulp=(Get-Ulp $t.raw) })
   }
 }
+# ---- share-type finding numbers are NOT comparative --------------------------------------------
+# A share ("84% of the previous period's Conversions", "is 70% of Conversions") is a part-of-a-total,
+# not a change between periods. Indexed as hasComparison=$true it could back "Conversions dropped 84%".
+# Shares still TRACE; they just cannot satisfy a comparison claim.
+#  - evidence keys named like a share (share, previousShare, effortShare, resultShare, ...). Fail
+#    closed: any future key ending in "share" is a share too, except the listed keys that hold a
+#    MEASURED metric value whose own period comparison lives in the headline.
+#  - statement percents equal to one of the finding's share values (its share evidence, or its
+#    scope.sharePct, the "within a 3% subset" clause), unless a non-share evidence value of the same
+#    finding has that value too (a delta that happens to equal a share keeps its comparison).
+#  - every percent in the statement of a rule whose statement percents are all shares.
+$script:ShareKeyRx = '(?i)share$'
+$script:ShareKeyMeasured = @('impressionShare')                 # ANOM_BUDGET_CONSTRAINED: the Search impression share metric
+$script:ShareOnlyPctRules = @('ANOM_PREVIOUS_ONLY')              # its percents: row share of the previous total, scope subset
+function Test-ShareEvidenceKey($key){
+  $k = [string]$key
+  if($script:ShareKeyMeasured -contains $k){ return $false }
+  return ($k -match $script:ShareKeyRx)
+}
+function Add-ShareNumber($list,$tok){
+  [void]$list.Add([ordered]@{ value=$tok.value; type=$tok.type; hasComparison=$false; share=$true; ulp=(Get-Ulp $tok.raw) })
+}
+function Test-NumIn($v,$vals){ foreach($x in @($vals)){ if($null -ne $x -and [math]::Abs([double]$x - [double]$v) -lt 1e-9){ return $true } }; return $false }
+function Add-FindingNumbers($list,$f){
+  # Same candidates, same order as before (statement first, then each evidence value); only the
+  # share-type ones are indexed with hasComparison=$false.
+  $shareVals = New-Object System.Collections.ArrayList
+  $otherVals = New-Object System.Collections.ArrayList
+  $evKeys = @()
+  if($f.evidence){ $evKeys = @($f.evidence.PSObject.Properties.Name) }
+  foreach($ek in $evKeys){
+    $isShareKey = Test-ShareEvidenceKey $ek
+    foreach($t in @(Get-MeasureTokens ([string]$f.evidence.$ek))){
+      if($t.type -ne 'percent'){ continue }
+      if($isShareKey){ [void]$shareVals.Add($t.value) } else { [void]$otherVals.Add($t.value) }
+    }
+  }
+  if($f.scope -and ($f.scope.PSObject.Properties.Name -contains 'sharePct') -and $null -ne $f.scope.sharePct){
+    $sp = $null; try { $sp = [double]$f.scope.sharePct } catch { $sp = $null }
+    if($null -ne $sp){ [void]$shareVals.Add($sp) }
+  }
+  $allPctShare = ($script:ShareOnlyPctRules -contains [string]$f.ruleId)
+  foreach($t in @(Get-MeasureTokens ([string]$f.statement))){
+    $isShare = $false
+    if($t.type -eq 'percent'){
+      if($allPctShare){ $isShare = $true }
+      elseif((Test-NumIn $t.value $shareVals) -and -not (Test-NumIn $t.value $otherVals)){ $isShare = $true }
+    }
+    if($isShare){ Add-ShareNumber $list $t }
+    else { [void]$list.Add([ordered]@{ value=$t.value; type=$t.type; hasComparison=$true; ulp=(Get-Ulp $t.raw) }) }
+  }
+  foreach($ek in $evKeys){
+    if(Test-ShareEvidenceKey $ek){ foreach($t in @(Get-MeasureTokens ([string]$f.evidence.$ek))){ Add-ShareNumber $list $t } }
+    else { Add-StringNumbers $list ([string]$f.evidence.$ek) }
+  }
+}
 function Add-AnnotationNumbers($list,$str){
-  # Numbers in a client-supplied CONTEXT annotation (U3). hasComparison=$false ON PURPOSE: a note number
-  # must trace like any figure BUT must NOT satisfy a comparison claim - so a fabricated "grew to 45,000"
-  # laundered through a note still trips the comparison guard.
+  # Numbers in an owner annotation (U3): the account owner's internal notes, used by the analyst and
+  # never quoted to the client. hasComparison=$false ON PURPOSE: a note number must trace like any
+  # figure BUT must NOT satisfy a comparison claim, so a "grew to 45,000" taken from a note trips the
+  # comparison guard (enforced in the comparison check below, which no longer exempts $h.ann).
   foreach($t in @(Get-MeasureTokens $str)){
     [void]$list.Add([ordered]@{ value=$t.value; type=$t.type; hasComparison=$false; ann=$true; ulp=(Get-Ulp $t.raw) })
   }
@@ -253,8 +311,7 @@ function Build-FactIndex($facts){
         $fid = [string]$f.fid
         if(-not $fid){ continue }
         if(-not $byFid.ContainsKey($fid)){ $byFid[$fid] = New-Object System.Collections.ArrayList }
-        Add-StringNumbers $byFid[$fid] $f.statement
-        if($f.evidence){ foreach($ek in $f.evidence.PSObject.Properties.Name){ Add-StringNumbers $byFid[$fid] ([string]$f.evidence.$ek) } }
+        Add-FindingNumbers $byFid[$fid] $f
       }
     }
   }
@@ -653,10 +710,10 @@ function Invoke-Closer($reportText, $facts, [switch]$TraceRecs){
           }
         }
         if($isCmp){
-          # a hit satisfies a comparison claim if it has comparison data OR it is a verbatim client annotation
-          # quote (the comparative verb is the client's words, not the tool's claim; a fabricated number still
-          # fails to trace, and a bare number on a non-annotation line has no $h.ann candidate in scope).
-          $anyCmp = $false; foreach($h in $hits){ if($h.hasComparison -or $h.ann){ $anyCmp=$true; break } }
+          # a hit satisfies a comparison claim only if it has comparison data. Owner-annotation numbers do
+          # NOT: notes are no longer quoted to the client, so a comparative verb beside a note figure would
+          # read as a measured period-over-period claim the facts cannot back.
+          $anyCmp = $false; foreach($h in $hits){ if($h.hasComparison){ $anyCmp=$true; break } }
           if(-not $anyCmp){
             [void]$violations.Add([ordered]@{ type='comparison-without-data'; section=$sec.header; detail="comparison claim on '$($tok.raw)' but the matching fact(s) have no comparison data"; snippet=$tok.raw })
           }

@@ -72,10 +72,10 @@ Assert ($mm.Keys.Count -eq 2) "blended Clicks => 2 distinct metric keys (got $($
 Assert ($mm['Clicks'].current -eq 100 -and $mm['Clicks [facebook-ads:clicks]'].current -eq 250) "both Clicks values survive (no overwrite)"
 
 Write-Host "== Normalize: dimension name collision =="
-$dims = FieldsConn @([pscustomobject]@{name='Campaign';id='g:campaign'}, [pscustomobject]@{name='Campaign';id='f:campaign'})
+$dimConnC = FieldsConn @([pscustomobject]@{name='Campaign';id='g:campaign'}, [pscustomobject]@{name='Campaign';id='f:campaign'})
 $objA=[pscustomobject]@{campaign_id='1';campaign_name='Alpha'}; $objB=[pscustomobject]@{campaign_id='2';campaign_name='Beta'}
 $node2 = Node @($objA,$objB,7) $null $null
-$dc = W ([pscustomobject]@{ visual=@{id='TABLE'}; displayOptions=[pscustomobject]@{title=$null}; source=$src; manualKpiOptions=$null; comparisonFormat='ABSOLUTE'; content=$null; target=$null; dims=$dims; metrics=(FieldsConn @([pscustomobject]@{name='Clicks';id='google-adwords:clicks'})); data=[pscustomobject]@{edges=@($node2)} })
+$dc = W ([pscustomobject]@{ visual=@{id='TABLE'}; displayOptions=[pscustomobject]@{title=$null}; source=$src; manualKpiOptions=$null; comparisonFormat='ABSOLUTE'; content=$null; target=$null; dims=$dimConnC; metrics=(FieldsConn @([pscustomobject]@{name='Clicks';id='google-adwords:clicks'})); data=[pscustomobject]@{edges=@($node2)} })
 $r = Normalize-Widget @{id='w6';visual='TABLE';section='s1'} $dc
 $dd = $r.rows[0].dimensions
 Assert ($dd.Keys.Count -eq 2) "dup Campaign dims => 2 keys (got $($dd.Keys.Count))"
@@ -806,6 +806,243 @@ Assert ($srcP -match 'Fetch-Widget [^\r\n]*cpForFetch') "AC11 the report fetch p
 $trendNulls = @([regex]::Matches($srcP,'Fetch-Widget [^\r\n]*New-RelDateRange[^\r\n]*')).Count
 Assert ($trendNulls -ge 1) "AC11 trend fetches still pass \$null and inherit the saved spec"
 
+Write-Host "== EXTR month compare: previous calendar month, proven or fallen back =="
+# MC1: Get-PreviousCalendarMonth
+$mc = Get-PreviousCalendarMonth '2026-01-01'
+Assert ($mc.start -eq '2025-12-01' -and $mc.end -eq '2025-12-31' -and $mc.lengthDays -eq 31) "MC1 January => the whole previous December (year boundary)"
+$mc = Get-PreviousCalendarMonth '2028-03-01'
+Assert ($mc.start -eq '2028-02-01' -and $mc.end -eq '2028-02-29' -and $mc.lengthDays -eq 29) "MC1 March in a leap year => Feb 1..29, 29 days"
+$mc = Get-PreviousCalendarMonth '2026-03-01'
+Assert ($mc.start -eq '2026-02-01' -and $mc.end -eq '2026-02-28' -and $mc.lengthDays -eq 28) "MC1 March in a non-leap year => Feb 1..28, 28 days"
+$mc = Get-PreviousCalendarMonth '2026-11-01'
+Assert ($mc.start -eq '2026-10-01' -and $mc.end -eq '2026-10-31' -and $mc.lengthDays -eq 31) "MC1 November => the whole 31-day October"
+Assert ($null -eq (Get-PreviousCalendarMonth '2026-11-15')) "MC1 a start that is not the 1st => null"
+Assert ($null -eq (Get-PreviousCalendarMonth 'garbage')) "MC1 garbage => null, no throw"
+Assert ($null -eq (Get-PreviousCalendarMonth $null)) "MC1 null => null, no throw"
+$oldMc=[Threading.Thread]::CurrentThread.CurrentCulture
+try {
+  [Threading.Thread]::CurrentThread.CurrentCulture=[Globalization.CultureInfo]::GetCultureInfo('de-DE')
+  $mcC = Get-PreviousCalendarMonth '2026-11-01'
+  Assert ($mcC.start -eq '2026-10-01' -and $mcC.end -eq '2026-10-31') "MC1 culture-proof (de-DE)"
+} finally { [Threading.Thread]::CurrentThread.CurrentCulture=$oldMc }
+
+# MC2: New-ComparePeriodPreviousMonth's shape
+$pmCp = New-ComparePeriodPreviousMonth
+Assert ($null -eq $pmCp.parentComparePeriod) "MC2 parentComparePeriod is null"
+Assert ($pmCp.comparePeriod.type -eq 'PERIOD' -and $pmCp.comparePeriod.period -eq 'PREVIOUS_MONTH') "MC2 comparePeriod is {type:PERIOD, period:PREVIOUS_MONTH}"
+Assert (-not ($pmCp.comparePeriod.PSObject.Properties.Name -contains 'start')) "MC2 no FROM start rides along"
+
+# MC3: Test-SameComparePeriod with PERIOD specs
+function PCp($period){ [pscustomobject]@{ parentComparePeriod=$null; comparePeriod=[pscustomobject]@{ type='PERIOD'; period=$period } } }
+function PCpNoPeriod { [pscustomobject]@{ parentComparePeriod=$null; comparePeriod=[pscustomobject]@{ type='PERIOD' } } }
+Assert (Test-SameComparePeriod (PCp 'PREVIOUS_MONTH') (New-ComparePeriodPreviousMonth)) "MC3 equal PERIOD specs are equivalent"
+Assert (Test-SameComparePeriod (PCp 'previousMonth') (New-ComparePeriodPreviousMonth)) "MC3 a saved 'previousMonth' matches our 'PREVIOUS_MONTH' (case + underscore)"
+Assert (Test-SameComparePeriod (PCp 'previous_month') (PCp 'PREVIOUSMONTH')) "MC3 underscore placement does not matter"
+Assert (-not (Test-SameComparePeriod (PCp 'PREVIOUS_QUARTER') (New-ComparePeriodPreviousMonth))) "MC3 a different PERIOD is not equivalent"
+Assert (-not (Test-SameComparePeriod (PCpNoPeriod) (PCpNoPeriod))) "MC3 two PERIOD specs with NO period are not equivalent"
+Assert (-not (Test-SameComparePeriod (PCp '') (PCp ''))) "MC3 two empty periods are not equivalent"
+Assert (-not (Test-SameComparePeriod (PCp $null) (New-ComparePeriodPreviousMonth))) "MC3 a null period on one side is not equivalent"
+Assert (-not (Test-SameComparePeriod (PCp '_') (PCp '__'))) "MC3 an all-underscore period is empty, not equivalent"
+Assert (-not (Test-SameComparePeriod (New-ComparePeriodPreviousMonth) (New-ComparePeriodFrom '2026-10-02' '2026-11-01'))) "MC3 PERIOD vs FROM is still a divergence"
+
+# MC4: the month-path gate
+function ResRP($start,$end){ (Resolve-ReportPeriod ([pscustomobject]@{ primary=[pscustomobject]@{ start=$start; end=$end; type='STATIC' } }) (New-Object DateTime(2026,12,7))).primary }
+$rpQ = (Resolve-ReportPeriod (DR -1 'quarter' 'RELATIVE') (New-Object DateTime(2026,12,7))).primary
+Assert ($null -eq (Get-MonthCompareWindow $rpQ 'computed')) "MC4 a quarter does not take the month path"
+Assert ($null -eq (Get-MonthCompareWindow (ResRP '2026-11-01' '2026-11-15') 'computed')) "MC4 a partial-month STATIC does not take the month path"
+Assert ($null -eq (Get-MonthCompareWindow (ResRP '2026-11-05' '2026-11-30') 'computed')) "MC4 a STATIC month not starting on the 1st does not take the month path"
+Assert ($null -eq (Get-MonthCompareWindow (ResRP '2026-10-01' '2026-11-30') 'computed')) "MC4 a multi-month STATIC does not take the month path"
+$gFull = Get-MonthCompareWindow (ResRP '2026-11-01' '2026-11-30') 'computed'
+Assert ($gFull.start -eq '2026-10-01' -and $gFull.end -eq '2026-10-31') "MC4 a full-month STATIC takes the month path (Oct 1..31)"
+$rpM = (Resolve-ReportPeriod (DR -1 'month' 'RELATIVE') (New-Object DateTime(2026,12,7))).primary
+$gRel = Get-MonthCompareWindow $rpM 'computed'
+Assert ($gRel.start -eq '2026-10-01' -and $gRel.end -eq '2026-10-31') "MC4 a RELATIVE month/-1 takes the month path"
+Assert ($null -eq (Get-MonthCompareWindow (ResRP '2026-11-01' '2026-11-30') 'untrusted')) "MC4 an untrusted basis never takes the month path"
+Assert ($null -eq (Get-MonthCompareWindow $null 'computed')) "MC4 no resolved primary => no month path"
+
+# MC5: run state on the month path, and its reversal on every non-proven path
+function Set-MonthRunState($start,$end){
+  $rpx = ResRP $start $end
+  $pwx = Get-PreviousWindow $rpx.startDate $rpx.endDate
+  $script:reportCp = New-ComparePeriodFrom $pwx.start $rpx.startDate
+  $script:compareBasis = 'computed'
+  $script:periodResolved = [ordered]@{ current=[ordered]@{ start=$rpx.startDate; end=$rpx.endDate }; previous=[ordered]@{ start=$pwx.start; end=$pwx.end }
+    lengthDays=[int]$pwx.lengthDays; currentLengthDays=[int]$pwx.lengthDays; previousLengthDays=[int]$pwx.lengthDays; basis='previous-period'; anchorDate='2026-12-07' }
+  $script:monthCompare=$false; $script:monthCompareFallback=$null; $script:sameLengthCp=$script:reportCp; $script:sameLengthPrev=$null
+  $g = Get-MonthCompareWindow $rpx $script:compareBasis
+  if($g){ Enter-MonthComparePath $g }
+}
+Set-MonthRunState '2026-11-01' '2026-11-30'
+Assert ($script:monthCompare -and $script:periodResolved.basis -eq 'previous-calendar-month') "MC5 a full month enters the month path"
+Assert ($script:periodResolved.previous.start -eq '2026-10-01' -and $script:periodResolved.previous.end -eq '2026-10-31') "MC5 previous is the whole of October"
+Assert ($script:periodResolved.lengthDays -eq 30 -and $script:periodResolved.currentLengthDays -eq 30 -and $script:periodResolved.previousLengthDays -eq 31) "MC5 lengthDays/currentLengthDays=30, previousLengthDays=31"
+Assert ($script:reportCp.comparePeriod.type -eq 'PERIOD' -and $script:sameLengthCp.comparePeriod.start -eq '2026-10-02') "MC5 reportCp is PREVIOUS_MONTH; sameLengthCp keeps FROM 2026-10-02"
+Set-CompareBasisUntrusted
+Assert ($script:compareBasis -eq 'untrusted') "MC5 D6 flip: compareBasis is untrusted"
+Assert ($script:periodResolved.basis -eq 'previous-period') "MC5 D6 flip: basis back to previous-period"
+Assert ($script:periodResolved.previous.start -eq '2026-10-02' -and $script:periodResolved.previous.end -eq '2026-10-31') "MC5 D6 flip: previous back to the same-length window"
+Assert ($script:periodResolved.previousLengthDays -eq $script:periodResolved.lengthDays) "MC5 D6 flip: previousLengthDays == lengthDays again"
+Assert (-not $script:monthCompare) "MC5 D6 flip: monthCompare false"
+Assert ([object]::ReferenceEquals($script:reportCp, $script:sameLengthCp)) "MC5 D6 flip: reportCp is the same-length compare"
+Assert ($null -eq $script:monthCompareFallback) "MC5 D6 flip: no fallback note on top of the untrusted one"
+Restore-SameLengthCompare
+Assert ($script:periodResolved.previous.start -eq '2026-10-02' -and $script:periodResolved.basis -eq 'previous-period') "MC5 Restore-SameLengthCompare is idempotent"
+Set-MonthRunState '2026-11-01' '2026-11-15'
+$prevBefore = $script:periodResolved.previous
+Restore-SameLengthCompare
+Assert ([object]::ReferenceEquals($script:periodResolved.previous, $prevBefore) -and $script:periodResolved.previousLengthDays -eq 15) "MC5 restore when the month path never ran keeps the same-length window"
+$script:periodResolved = $null; $script:sameLengthCp = $null
+$thr=$false; try { Set-CompareBasisUntrusted } catch { $thr=$true }
+Assert ((-not $thr) -and $null -eq $script:reportCp) "MC5 untrusted from the start (no periodResolved) restores without throwing"
+
+# MC6: the STATIC previous-month pull gets a VALID adjacent compare (the D3b invariant, pinned by AC4)
+$psCp = $null; $thr=$false
+try { $psCp = New-ComparePeriodFrom (Get-PreviousWindow '2026-10-01' '2026-10-31').start '2026-10-01' } catch { $thr=$true }
+Assert ((-not $thr) -and $psCp.comparePeriod.start -eq '2026-08-31') "MC6 prev-month pull compare = FROM 2026-08-31 (adjacent to Oct 1)"
+$thr=$false; try { [void](New-ComparePeriodFrom '2026-10-02' '2026-10-01') } catch { $thr=$true }
+Assert $thr "MC6 the old shape (same-length FROM after the pull's start) is refused"
+
+# MC7: D6b with a fake fetch. Witness objects carry ONE row; $flags marks a totals row.
+function PW($cells,$compare,[switch]$Totals,[int]$Dims=0,[int]$ExtraRows=0){
+  $edges=@(Node $cells $compare @{ t=[bool]$Totals; s=$false })
+  for($i=0;$i -lt $ExtraRows;$i++){ $edges += (Node $cells $compare $null) }
+  $dimsConn = FieldsConn @(for($d=0;$d -lt $Dims;$d++){ [pscustomobject]@{ id="d$d"; name="Day" } })
+  W ([pscustomobject]@{ id='x'; dims=$dimsConn; data=[pscustomobject]@{ edges=$edges } })
+}
+# $table: widget id -> @{ M=<obj>; S=<obj>; P=<obj> }. M/S are told apart by the compare TYPE, P by a non-null dateRange.
+$script:mpCalls = New-Object System.Collections.ArrayList
+$mpFetch = {
+  param($fw,$fdr,$fcp)
+  $k = 'S'
+  if($null -ne $fdr){ $k = 'P' } elseif([string]$fcp.comparePeriod.type -eq 'PERIOD'){ $k = 'M' }
+  [void]$script:mpCalls.Add([pscustomobject]@{ id=[string]$fw.id; kind=$k; dr=$fdr; cp=$fcp })
+  $e = $script:mpTable[[string]$fw.id]
+  if($e){ return $e[$k] }
+  return $null
+}
+$mpPrevDr = [pscustomobject]@{ parent=$null; primary=[pscustomobject]@{ start='2026-10-01'; end='2026-10-31'; type='STATIC' }; comparison=$null; baseDate=$null; timeZone=$null }
+$mpPrevCp = New-ComparePeriodFrom '2026-08-31' '2026-10-01'
+$mpSameCp = New-ComparePeriodFrom '2026-10-02' '2026-11-01'
+function Run-MP($ids,$budget,$perWait){
+  $script:mpCalls.Clear()
+  if($null -eq $budget){ $budget = { 2147483647 } }
+  if($null -eq $perWait){ $perWait = 90000 }
+  $ws = @($ids | ForEach-Object { @{ id=$_; visual='KPI' } })
+  return (Invoke-MonthCompareProbe -Widgets $ws -Fetch $mpFetch -PrevStaticDr $mpPrevDr -MonthCp (New-ComparePeriodPreviousMonth) `
+            -SameLengthCp $mpSameCp -PrevStaticCp $mpPrevCp -BudgetLeftMs $budget -PerWidgetWaitMs $perWait)
+}
+$PROVE = @{ M=(PW @('Total',20417,0.05) @('Total',20417,0.05) -Totals); S=(PW @('Total',20270,0.05) @('Total',20270,0.05) -Totals); P=(PW @('Total',20417,0.05) $null -Totals) }
+$SPARSE = @{ M=(PW @(5) @(5)); S=(PW @(5) @(5)); P=(PW @(5) $null) }
+
+# proven
+$script:mpTable = @{ A=$PROVE; B=$PROVE }
+$r = Run-MP @('A','B')
+Assert ($r.verdict -eq 'proven' -and $r.reason -eq 'proven' -and $r.widgetId -eq 'A' -and $r.metricIndex -eq 1) "MC7 proven: M==P on a discriminating cell (index 1)"
+Assert ($r.monthValue -eq 20417 -and $r.sameLengthValue -eq 20270 -and $r.staticValue -eq 20417) "MC7 proven: carries the witness values for the console"
+Assert (@($script:mpCalls | Where-Object { $_.id -eq 'B' }).Count -eq 0) "MC7 stops at the first proving witness"
+$mCall = @($script:mpCalls | Where-Object { $_.kind -eq 'M' })[0]; $sCall = @($script:mpCalls | Where-Object { $_.kind -eq 'S' })[0]; $pCall = @($script:mpCalls | Where-Object { $_.kind -eq 'P' })[0]
+Assert ($null -eq $mCall.dr -and $mCall.cp.comparePeriod.period -eq 'PREVIOUS_MONTH') "MC7 the PREVIOUS_MONTH value uses the production shape (dateRange null)"
+Assert ($null -eq $sCall.dr -and $sCall.cp.comparePeriod.start -eq '2026-10-02') "MC7 the same-length discriminator uses the production shape too"
+Assert ($pCall.dr.primary.type -eq 'STATIC' -and $pCall.cp.comparePeriod.start -eq '2026-08-31') "MC7 the STATIC previous-month pull sends its own valid adjacent compare"
+# non-discriminating witness skipped (sparse provider: Oct 1-31 == Oct 2-31)
+$script:mpTable = @{ A=$SPARSE; B=$PROVE }
+$r = Run-MP @('A','B')
+Assert ($r.verdict -eq 'proven' -and $r.widgetId -eq 'B') "MC7 a non-discriminating witness is skipped, the next one proves"
+Assert (@($r.skipped) -contains 'A:non-discriminating') "MC7 the skipped widget is recorded"
+$script:mpTable = @{ A=$SPARSE }
+$r = Run-MP @('A')
+Assert ($r.verdict -eq 'fallback' -and $r.reason -eq 'no-witness') "MC7 only non-discriminating witnesses => fallback (never proven on 5 = 5 = 5)"
+# no totals row, many rows (by-day table): edges[0] is no longer a witness
+$script:mpTable = @{ A=@{ M=(PW @(7) @(9) -ExtraRows 2); S=(PW @(7) @(8) -ExtraRows 2); P=(PW @(9) $null -ExtraRows 2) }; B=$PROVE }
+$r = Run-MP @('A','B')
+Assert ($r.widgetId -eq 'B' -and (@($r.skipped) -contains 'A:no-witness-row')) "MC7 a multi-row widget with no totals row is never a witness"
+$script:mpTable = @{ A=@{ M=(PW @('d1',9) @('d0',9) -Dims 1); S=(PW @('d1',8) @('d0',8) -Dims 1); P=(PW @('d0',9) $null -Dims 1) }; B=$PROVE }
+$r = Run-MP @('A','B')
+Assert ($r.widgetId -eq 'B') "MC7 a single row of a DIMENSIONED widget is not a witness"
+# misaligned shape skipped, not a mismatch
+$script:mpTable = @{ A=@{ M=(PW @(1,2,3) @(10,20,30) -Totals); S=(PW @(1,2,3) @(10,21,30) -Totals); P=(PW @(10,99) $null -Totals) }; B=$PROVE }
+$r = Run-MP @('A','B')
+Assert ($r.verdict -eq 'proven' -and $r.widgetId -eq 'B' -and (@($r.skipped) -contains 'A:misaligned')) "MC7 a widget whose cell shapes differ is skipped, not a mismatch"
+# aligned by index, floats with tolerance: the old first-numeric-cell rule paired different metrics here
+$script:mpTable = @{ A=@{ M=(PW @('T',1,2) @('T',$null,(0.1+0.2)) -Totals); S=(PW @('T',1,2) @('T',$null,0.5) -Totals); P=(PW @('T',20417,0.3) $null -Totals) } }
+$r = Run-MP @('A')
+Assert ($r.verdict -eq 'proven' -and $r.metricIndex -eq 2) "MC7 cells compare at the SAME index, floats within tolerance (0.1+0.2 == 0.3)"
+Assert (Test-ProbeNumberEqual 20417 20417.0) "MC7 an int and its double are equal"
+Assert (-not (Test-ProbeNumberEqual 20417 20270)) "MC7 different integers are unequal"
+Assert (-not (Test-ProbeNumberEqual 0.0123 0.0124)) "MC7 small rates that differ are unequal"
+Assert (-not (Test-ProbeNumberEqual '5' 5)) "MC7 a string is never numeric evidence"
+# real mismatch => fallback, and nothing after it is consulted
+$script:mpTable = @{ A=@{ M=(PW @('T',19000) @('T',19000) -Totals); S=(PW @('T',20270) @('T',20270) -Totals); P=(PW @('T',20417) $null -Totals) }; B=$PROVE }
+$r = Run-MP @('A','B')
+Assert ($r.verdict -eq 'fallback' -and $r.reason -eq 'mismatch' -and $r.widgetId -eq 'A') "MC7 a real mismatch on an aligned, discriminating cell => fallback"
+Assert (@($script:mpCalls | Where-Object { $_.id -eq 'B' }).Count -eq 0) "MC7 a mismatch stops the probe (a later match cannot outvote it)"
+$script:mpTable = @{ A=@{ M=(PW @('T',20417,19000) @('T',20417,19000) -Totals); S=(PW @('T',20270,18000) @('T',20270,18000) -Totals); P=(PW @('T',20417,19999) $null -Totals) } }
+$r = Run-MP @('A')
+Assert ($r.reason -eq 'mismatch' -and $r.metricIndex -eq 2) "MC7 within one widget a mismatching cell beats a proving cell"
+# no witness at all
+$script:mpTable = @{}
+$r = Run-MP @('A','B')
+Assert ($r.verdict -eq 'fallback' -and $r.reason -eq 'no-witness' -and $r.tried -eq 2) "MC7 no witness (nothing came back) => fallback"
+# at most 5 widgets
+$script:mpTable = @{}; foreach($id in 'a','b','c','d','e','f','g'){ $script:mpTable[$id]=$SPARSE }
+$r = Run-MP @('a','b','c','d','e','f','g')
+Assert ($r.tried -eq 5 -and @($script:mpCalls | Where-Object { $_.id -in 'f','g' }).Count -eq 0) "MC7 tries at most 5 data widgets"
+# budget
+$script:mpTable = @{ A=$PROVE }
+$r = Run-MP @('A') { 179999 } 90000
+Assert ($r.verdict -eq 'fallback' -and $r.reason -eq 'budget' -and $script:mpCalls.Count -eq 0) "MC7 run budget under 2x the per-widget wait => skipped, no fetch, fallback"
+$r = Run-MP @('A') { 180000 } 90000
+Assert ($r.verdict -eq 'proven') "MC7 exactly 2x the per-widget wait is enough"
+$script:mpBudgetCalls = 0
+$script:mpTable = @{ A=$SPARSE; B=$PROVE }
+$r = Run-MP @('A','B') { $script:mpBudgetCalls++; if($script:mpBudgetCalls -le 1){ 500000 } else { 1000 } } 90000
+Assert ($r.reason -eq 'budget' -and $r.tried -eq 1 -and @($script:mpCalls | Where-Object { $_.id -eq 'B' }).Count -eq 0) "MC7 the budget is re-checked before every widget"
+$r = Invoke-MonthCompareProbe -Widgets @(@{id='A';visual='KPI'}) -Fetch $mpFetch -PrevStaticDr $mpPrevDr -MonthCp (New-ComparePeriodPreviousMonth) -SameLengthCp $mpSameCp -PrevStaticCp $null -BudgetLeftMs { 2147483647 } -PerWidgetWaitMs 1
+Assert ($r.verdict -eq 'fallback' -and $r.reason -eq 'no-probe-shape') "MC7 no valid STATIC-pull compare => fallback without fetching"
+
+# MC8: the probes give the shared fetch state back
+$script:connectCalls=0; $script:connectShouldWork=$true
+$script:reconnects=1; $script:outstandingComputes=0; $script:lastFetchOutcome=@{ id='before' }
+$snap = Get-ProbeFetchSnapshot
+$script:reconnects=3; $script:lastFetchOutcome=@{ id='probe' }
+Restore-ProbeFetchState $snap
+Assert ($script:reconnects -eq 1 -and $script:lastFetchOutcome.id -eq 'before' -and $script:outstandingComputes -eq 0) "MC8 reconnect count and last outcome are restored"
+Assert ($script:connectCalls -eq 0) "MC8 no reconnect when the probes left nothing running"
+$script:reconnects=0; $script:outstandingComputes=0; $snap = Get-ProbeFetchSnapshot
+$script:reconnects=3; $script:outstandingComputes=2
+Restore-ProbeFetchState $snap
+Assert ($script:connectCalls -eq 1 -and $script:outstandingComputes -eq 0 -and $script:reconnects -eq 0) "MC8 a probe compute left on the live socket is orphaned by a fresh socket, without spending a reconnect"
+$script:connectCalls=0; $script:connectShouldWork=$false
+$script:outstandingComputes=2
+Restore-ProbeFetchState $snap
+Assert ($script:outstandingComputes -eq 2) "MC8 if that reconnect fails the stale-verdict guard is kept, not zeroed"
+$script:connectShouldWork=$true
+
+# MC9: the single client-readable disclosure
+$prFb = [ordered]@{ current=[ordered]@{ start='2026-11-01'; end='2026-11-30' }; previous=[ordered]@{ start='2026-10-02'; end='2026-10-31' }; lengthDays=30 }
+$wFb = Get-CompareBasisWarning $prFb (PCp 'previousMonth') $mpSameCp $true
+Assert ($wFb -like 'comparison basis: the full previous calendar month could not be confirmed, so this report compares 2026-11-01 to 2026-11-30 against the same-length window 2026-10-02 to 2026-10-31.*') "MC9 fallback warning is plain, dated and keeps the 'comparison basis:' prefix"
+Assert ($wFb -match "The dashboard itself is set to 'previousMonth'") "MC9 the saved-setting divergence is folded into the SAME warning"
+Assert ($wFb -notmatch 'widget|non-zero|20417') "MC9 no widget id, raw value or 'non-zero' reaches the client text"
+$wFb2 = Get-CompareBasisWarning $prFb (New-ComparePeriodFrom '2026-10-02' '2026-11-01') $mpSameCp $true
+Assert ($wFb2 -like 'comparison basis: the full previous*' -and $wFb2 -notmatch 'dashboard') "MC9 fallback with a matching saved spec still discloses, without the dashboard sentence"
+$prOk = [ordered]@{ current=[ordered]@{ start='2026-11-01'; end='2026-11-30' }; previous=[ordered]@{ start='2026-10-01'; end='2026-10-31' } }
+Assert ($null -eq (Get-CompareBasisWarning $prOk (PCp 'previousMonth') (New-ComparePeriodPreviousMonth) $false)) "MC9 proven month compare matching the saved 'previousMonth' => no warning"
+$wDiv = Get-CompareBasisWarning $prOk (New-ComparePeriodFrom '2026-10-02' '2026-11-01') (New-ComparePeriodPreviousMonth) $false
+Assert ($wDiv -like 'comparison basis: this report compares 2026-11-01 to 2026-11-30 against the preceding 2026-10-01 to 2026-10-31. The dashboard itself is set to a window starting 2026-10-02*') "MC9 the existing D7 divergence text is unchanged"
+
+# MC10: run-body wiring the functions above cannot see
+$srcM = Get-Content $srcPath -Raw
+$iSnap = $srcM.IndexOf('$probeSnap = Get-ProbeFetchSnapshot'); $iD6 = $srcM.IndexOf('$vSaved  = Get-ProbeCurrentValue'); $iD6b = $srcM.IndexOf('$mres = Invoke-MonthCompareProbe'); $iRest = $srcM.IndexOf('Restore-ProbeFetchState $probeSnap'); $iMain = $srcM.IndexOf('$cpForFetch = $script:reportCp')
+Assert ($iSnap -gt 0 -and $iSnap -lt $iD6 -and $iD6 -lt $iD6b -and $iD6b -lt $iRest -and $iRest -lt $iMain) "MC10 snapshot before D6, restore after D6b, both before the report fetch"
+Assert ($srcM -match 'Get-ProbeCurrentValue \(Fetch-Widget \$pw0 \$script:dr \$script:sameLengthCp' -and $srcM -match 'Get-ProbeCurrentValue \(Fetch-Widget \$pw0 \$drStatic \$script:sameLengthCp') "MC10 D6 fetches with the same-length compare, never the unproven one"
+Assert ($srcM -notmatch 'Fetch-Widget \$pw0 [^\r\n]*reportCp') "MC10 D6 no longer passes reportCp"
+Assert ($srcM -match "if\(\`$script:monthCompare -and \`$script:compareBasis -eq 'computed'\)\{\s*\r?\n\s*\`$pmS") "MC10 D6b never runs once the basis is untrusted"
+Assert ($srcM -match "if\(\`$script:compareBasis -eq 'untrusted'\)\{ Restore-SameLengthCompare") "MC10 pre-fetch invariant: an untrusted basis carries no month state"
+Assert (@([regex]::Matches($srcM,"\`$script:compareBasis = 'untrusted'")).Count -eq 3) "MC10 'untrusted' is assigned only by the default, the startup catch (both before the month path) and Set-CompareBasisUntrusted"
+Assert ($srcM -match 'New-ComparePeriodFrom \(Get-PreviousWindow \$pmS \$pmE\)\.start \$pmS') "MC10 the STATIC previous-month pull builds its own adjacent compare"
+Assert ($srcM -notmatch '\$warnings \+= \$script:monthCompareFallback') "MC10 the fallback is not a second, raw warning"
+
 Write-Host "== EXTR-aStrictSchema-1: schema drift fails fast; 4xx bodies are read =="
 # 2026-10-06: Swydo dropped the socketId argument from Widget.fields. Every widget query then
 # answered 400 GRAPHQL_VALIDATION_FAILED, Invoke-GQL read the drained stream as '', and the fetch
@@ -936,6 +1173,237 @@ $USERINPUT_400  = '{"errors":[{"message":"bad range","extensions":{"code":"BAD_U
   Assert ($m7 -match 'GRAPHQL_VALIDATION_FAILED') "AC7 Fetch-Widget surfaces the validation error"
   Assert ($sw7.ElapsedMilliseconds -lt 5000) "AC7 and does so without waiting out the 30 s widget budget (took $($sw7.ElapsedMilliseconds) ms)"
 }
+# ===================== EXTR-aPrevPass-1: previous-period pass (offline, synthetic objects) =====================
+Write-Host "== EXTR-aPrevPass-1: Test-PrevPassAdditive parity with the analyzer (Test-Additive AND Test-Summable) =="
+$ppIds = @(
+  # the review's examples
+  'google-adwords:value_per_conversion','ga4:screenPageViewsPerSession','google-analytics-4:screenPageViewsPerSession','ga4:sessionConversionRate',
+  'google-analytics-4:sessionConversionRate','facebook-ads:costPerActionType::link_click','facebook-ads:costPerActionType::lead',
+  # metric ids used across the test fixtures
+  'bing-ads:clicks','bing-ads:ctr','bing-ads:impressions','bing-ads:return_on_ad_spend','bing-ads:spend','email:open_rate','email:unsubscribe_rate',
+  'facebook-ads:actionValues::purchase','facebook-ads:actions::lead','facebook-ads:actions::link_click','facebook-ads:clicks','facebook-ads:conversions',
+  'facebook-ads:cpc','facebook-ads:ctr','facebook-ads:ctrLink','facebook-ads:impressions','facebook-ads:inline_link_click_ctr','facebook-ads:reach','facebook-ads:spend',
+  'g:clicks','g:cost','ga4:activeUsers','ga4:bounce_rate','ga4:engagement_rate','ga4:engagement_time_micros','ga4:eventsPerSession','ga4:events_per_session_rate','ga4:sessions',
+  'google-adwords:1cc58fab:search_impression_share','google-adwords:5f491ddf:search_exact_match_impression_share','google-adwords:active_view_non_viewable_impression_rate',
+  'google-adwords:all_conversions','google-adwords:all_conversions_value','google-adwords:average_cpc','google-adwords:average_cpm','google-adwords:clicks',
+  'google-adwords:conversion_rate','google-adwords:conversions','google-adwords:conversions_value','google-adwords:conversions_value_micros','google-adwords:cost',
+  'google-adwords:cost_micros','google-adwords:cost_per_conversion','google-adwords:ctr','google-adwords:impression_share','google-adwords:impressions',
+  'google-adwords:interaction_rate','google-adwords:link_clicks','google-adwords:quality_info_quality_score','google-adwords:revenue','google-adwords:roas',
+  'google-adwords:search_exact_match_impression_share','google-adwords:search_impression_share','google-adwords:search_lost_is_budget','google-adwords:target_cpa',
+  'google-adwords:target_roas','google-adwords:value_per_all_conversions','google-adwords:video_view_rate','google-analytics-4:activeUsers','google-analytics-4:cpc',
+  'google-analytics-4:engagement_time_micros','google-analytics-4:eventValue','google-analytics-4:newUsers','google-analytics-4:sessions','google-analytics-4:totalUsers',
+  'google-analytics-4:users','linkedin-ads:cpc','mailchimp:opens','mailchimp:sends','microsoft-advertising:average_cpc','microsoft-advertising:clicks',
+  'microsoft-advertising:cost_micros','pinterest:cpm','provb:leads','provc:leads','semrush:clicks','semrush:impressions','seo:average_position','shopify:conversions',
+  'shopify:orders','shopify:revenue','shopify:sessions','shopify:total_sales_micros','someads:cost','tiktok-ads:spend','x:amount_spent','x:aov','x:average_cpc',
+  'x:average_impression_frequency_per_user','x:average_position','x:bounces','x:budget','x:clicks','x:conversion_rate','x:conversions','x:conversions_value',
+  'x:conversions_value_micros','x:cost','x:cost_micros','x:cost_per_conversion','x:cpl','x:cpm','x:ctr','x:exchange_rate','x:frequency','x:impression_share',
+  'x:impressions','x:keyword_ranking','x:orders','x:position','x:purchase_roas','x:quality_score','x:reach','x:roas','x:search_lost_is_budget','x:sessions',
+  'x:some_unknown_metric','x:spend','x:uniqueUsers','x:unique_visitors','x:value','x:value_per_conversion','x:websitePurchaseRoas','x:y'
+)
+# The analyzer is dot-sourced in a CHILD scope, so its functions never shadow the extractor's here.
+$ppAnz = & { param($ids) . "$PSScriptRoot\..\skill\scripts\Analyze-SwydoReport.ps1" -DefineOnly; $h=@{}; foreach($i in $ids){ $h[$i]=[bool]((Test-Additive $i) -and (Test-Summable $i)) }; $h } $ppIds
+Assert ($ppAnz.Count -eq @($ppIds | Sort-Object -Unique).Count) "AP0 the analyzer verdicts were computed for every id ($($ppAnz.Count))"
+$ppDiff = @($ppIds | Where-Object { [bool](Test-PrevPassAdditive $_) -ne [bool]$ppAnz[$_] })
+Assert ($ppDiff.Count -eq 0) "AP1 extractor and analyzer agree on every id (differ: $($ppDiff -join ', '))"
+foreach($ppNo in @('google-adwords:value_per_conversion','ga4:screenPageViewsPerSession','ga4:sessionConversionRate','facebook-ads:costPerActionType::link_click','google-analytics-4:totalUsers','google-adwords:conversion_rate')){
+  Assert (-not (Test-PrevPassAdditive $ppNo)) "AP2 '$ppNo' is NOT summed, so a missing current value is null, not 0"
+}
+foreach($ppYes in @('google-adwords:conversions','google-adwords:cost_micros','ga4:sessions','facebook-ads:actions::link_click','google-adwords:all_conversions_value')){
+  Assert (Test-PrevPassAdditive $ppYes) "AP2 '$ppYes' is summed, so a missing current value is 0"
+}
+Assert (-not (Test-PrevPassAdditive $null)) "AP2 a null id is not summed"
+
+Write-Host "== EXTR-aPrevPass-1: time dimensions =="
+foreach($ppT in @('Month','Week','Date','Day','Quarter','Year','Hour','Hour of day','Day of week','Year month','yearMonth','ISO week','Fiscal year')){
+  Assert (Test-PrevPassTimeDimension @($ppT)) "AT1 '$ppT' is a time dimension for the pass"
+}
+foreach($ppT in @('Campaign','Conversion action name','Update','Days to conversion','Keyword','Device')){
+  Assert (-not (Test-PrevPassTimeDimension @($ppT))) "AT2 '$ppT' is not a time dimension"
+}
+Assert (Test-PrevPassTimeDimension (Get-PrevPassDimTerms @('Period') @('google-analytics-4:yearMonth'))) "AT3 a renamed time dimension is caught by its field id"
+Assert (-not (Test-TrendTimeWidget @('Quarter'))) "AT4 the trend detector stays month/week/date/day (a Quarter table is not a month series)"
+
+# ---- fixtures: one dimension (conversion action, cells carry an id), metrics conversions + conversion_rate ----
+$ppSrc = [pscustomobject]@{ parts=@([pscustomobject]@{ id='pt1'; provider=[pscustomobject]@{ id='google-adwords'; name='Google Ads' }; dataSource=$null }) }
+$ppMetIds = @('google-adwords:conversions','google-adwords:conversion_rate')
+$ppParent = [pscustomobject]@{ primary=[pscustomobject]@{ type='PARENT' } }
+function PpCell($label,$cid){ if($null -eq $cid){ return [pscustomobject]@{ conversion_action_name=$label } }; return [pscustomobject]@{ conversion_action_id=$cid; conversion_action_name=$label } }
+function PpRow($cell,$cur,$cmp){ return @{ c=$cell; cur=@($cur); cmp=@($cmp) } }
+function PpObj($rows,$total,$dimName,$dimId,$dr){
+  if(-not $dimName){ $dimName='Conversion action'; $dimId='google-adwords:conversion_action' }
+  if($null -eq $dr){ $dr=$script:ppParent }
+  $edges=@()
+  foreach($r in @($rows)){ $edges += (Node (@($r.c) + @($r.cur)) (@($r.c) + @($r.cmp)) $null) }
+  if($total){ $edges += (Node (@('Total') + @($total.cur)) (@('Total') + @($total.cmp)) @{ t=$true; s=$false }) }
+  $metConn = FieldsConn @($script:ppMetIds | ForEach-Object { [pscustomobject]@{ id=$_; name=(($_ -split ':')[-1]) } })
+  W ([pscustomobject]@{ visual=@{id='TABLE'}; displayOptions=[pscustomobject]@{title='Conversions by action'}; source=$script:ppSrc; manualKpiOptions=$null
+       comparisonFormat='ABSOLUTE'; content=$null; target=$null; dims=(FieldsConn @([pscustomobject]@{ name=$dimName; id=$dimId }))
+       metrics=$metConn; data=[pscustomobject]@{ edges=$edges; pageInfo=[pscustomobject]@{ hasNextPage=$false; endCursor=$null } }; dateRange=$dr })
+}
+function PpOutcome($outcome,$reason,[switch]$Truncated){ [pscustomobject]@{ id='p'; outcome=$outcome; reason=$reason; pagesFetched=1; endCursor=$null; truncated=[bool]$Truncated; hasNextPage=$false; waitedMs=0; queries=1 } }
+function PpNorm($obj,$oc){ if($null -eq $oc){ $oc=PpOutcome 'filled' $null }; Normalize-Widget @{ id='wpp'; visual='TABLE'; section='s1' } $obj $oc 0 }
+function PpNewPass { [ordered]@{ state='ran'; window=$null; widgets=@(); rowsAdded=0; widgetsWithMismatch=@(); widgetsNotChecked=@() } }
+# current: A 10 (prev 20), B 5 (prev 10); total 15, compare total 130 (C's 100 is in the total and in no row)
+$ppCurRows = @((PpRow (PpCell 'A' '1') @(10,0.1) @(20,0.2)), (PpRow (PpCell 'B' '2') @(5,0.05) @(10,0.1)))
+$ppCurTot  = @{ cur=@(15,0.08); cmp=@(130,0.3) }
+$ppPrevRows = @((PpRow (PpCell 'A' '1') @(20,0.2) @(0,0)), (PpRow (PpCell 'B' '2') @(10,0.1) @(0,0)),
+                (PpRow (PpCell 'C - Directions' '3') @(100,0.5) @(0,0)), (PpRow (PpCell 'D' '4') @(0,0) @(0,0)))
+$ppPrevTot = @{ cur=@(130,0.3); cmp=@(0,0) }
+
+Write-Host "== EXTR-aPrevPass-1: Merge-PreviousPeriodRows adds previous-only rows =="
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+$ppAdded = @($ppW.rows | Where-Object { $_.previousOnly })
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsAdded -eq 1) "AM1 one previous-only row added (status '$($ppR.status)' reason '$($ppR.reason)' added $($ppR.rowsAdded))"
+Assert ($ppAdded.Count -eq 1 -and @($ppAdded[0].dimensions.Values)[0] -eq 'C - Directions') "AM1 the added row is the previous-only action"
+$ppMv = @($ppAdded[0].metrics.Values)
+Assert ($ppMv[0].current -eq 0 -and $null -ne $ppMv[0].current -and $ppMv[0].compare -eq 100) "AM2 additive metric: current 0, compare = the previous value"
+Assert ($null -eq $ppMv[1].current -and $ppMv[1].compare -eq 0.5) "AM3 non-additive metric (conversion_rate): current null, compare kept"
+Assert (@($ppW.rows | Where-Object { @($_.dimensions.Values)[0] -eq 'D' }).Count -eq 0) "AM4 an all-zero previous row is not added"
+Assert ($ppR.rowsCompared -eq 2 -and $ppR.valueMismatches -eq 0 -and -not $ppR.totalMismatch) "AM5 shared rows audited: 2 compared, no mismatch"
+Assert ($ppAdded[0].rowKey -like '3|*') "AM6 the added row's rowKey continues the widget's ordinals (got '$($ppAdded[0].rowKey)')"
+$ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+Assert ($ppPass.rowsAdded -eq 1 -and @($ppPass.widgetsNotChecked).Count -eq 0 -and @($ppPass.widgets).Count -eq 1) "AM7 an ok widget is recorded, counted, and not 'not checked'"
+
+Write-Host "== EXTR-aPrevPass-1: value and total mismatches are counted =="
+$ppPrevMis = @((PpRow (PpCell 'A' '1') @(21,0.2) @(0,0)), (PpRow (PpCell 'B' '2') @(10,0.1) @(0,0)), (PpRow (PpCell 'C - Directions' '3') @(100,0.5) @(0,0)))
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevMis @{ cur=@(131,0.3); cmp=@(0,0) })
+Assert ($ppR.valueMismatches -eq 1) "AX1 one shared row differs from the comparison column (got $($ppR.valueMismatches))"
+Assert ($ppR.totalMismatch) "AX2 the previous total (131) differs from the comparison total (130)"
+$ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+Assert (@($ppPass.widgetsWithMismatch) -contains 'wpp') "AX3 the widget is listed in widgetsWithMismatch"
+
+Write-Host "== EXTR-aPrevPass-1: truncated or failed current pull adds nothing =="
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot) (PpOutcome 'incomplete' 'partial-pages' -Truncated)
+$ppN0 = @($ppW.rows).Count
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+Assert ($ppR.status -eq 'incomplete' -and $ppR.reason -eq 'current-truncated' -and $ppR.rowsAdded -eq 0 -and @($ppW.rows).Count -eq $ppN0) "AC1 truncated current table: nothing added, status incomplete/current-truncated"
+$ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+Assert (@($ppPass.widgetsNotChecked) -contains 'wpp:current-truncated') "AC2 a truncated current table lands in widgetsNotChecked"
+foreach($ppOc in @(@('incomplete','budget-exhausted'),@('incomplete','run-budget-exhausted'),@('rejected',$null))){
+  $ppW = PpNorm (PpObj $ppCurRows $ppCurTot) (PpOutcome $ppOc[0] $ppOc[1])
+  $ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+  Assert ($ppR.status -eq 'incomplete' -and $ppR.reason -eq 'current-incomplete' -and $ppR.rowsAdded -eq 0) "AC3 current fetch '$($ppOc[0])' => nothing added, current-incomplete"
+}
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot) (PpOutcome 'empty-resolved' $null)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+Assert ($ppR.status -eq 'ok') "AC4 an empty-resolved current fetch is a complete current table"
+
+Write-Host "== EXTR-aPrevPass-1: non-exhaustive (top-N) tables add nothing =="
+# current rows 15 but total 40: the widget shows a cut, so C may simply sit below it
+$ppW = PpNorm (PpObj $ppCurRows @{ cur=@(40,0.08); cmp=@(130,0.3) })
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+Assert ($ppR.status -eq 'non-exhaustive' -and $ppR.reason -eq 'current-rows-not-total' -and $ppR.rowsAdded -eq 0) "AN1 current rows do not sum to the current total => nothing added ($($ppR.status)/$($ppR.reason))"
+Assert ($ppR.rowsCompared -eq 2) "AN1 the shared-row audit still runs on a non-exhaustive table"
+$ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+Assert (@($ppPass.widgetsNotChecked) -contains 'wpp:non-exhaustive/current-rows-not-total') "AN2 a non-exhaustive widget counts toward widgetsNotChecked"
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows @{ cur=@(400,0.3); cmp=@(0,0) })
+Assert ($ppR.status -eq 'non-exhaustive' -and $ppR.reason -eq 'previous-rows-not-total' -and $ppR.rowsAdded -eq 0) "AN3 previous rows do not sum to the previous total => nothing added"
+$ppW = PpNorm (PpObj $ppCurRows @{ cur=@(15,0.08); cmp=@(60,0.3) })
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+Assert ($ppR.status -eq 'non-exhaustive' -and $ppR.reason -eq 'compare-exceeds-total' -and $ppR.rowsAdded -eq 0) "AN4 merged comparison rows would exceed the comparison total => nothing added"
+$ppW = PpNorm (PpObj $ppCurRows $null)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+Assert ($ppR.status -eq 'non-exhaustive' -and $ppR.reason -eq 'current-no-total' -and $ppR.rowsAdded -eq 0) "AN5 no current total row => cannot prove exhaustive, nothing added"
+$ppW = PpNorm (PpObj $ppCurRows @{ cur=@(15.004,0.08); cmp=@(130,0.3) })
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsAdded -eq 1) "AN6 a display-rounding difference is tolerated"
+
+Write-Host "== EXTR-aPrevPass-1: merge keys (cell id, else label; duplicates are ambiguous) =="
+# a renamed action (same id) is the SAME row, not previous-only
+$ppPrevRen = @((PpRow (PpCell 'A (old name)' '1') @(20,0.2) @(0,0)), (PpRow (PpCell 'B' '2') @(10,0.1) @(0,0)), (PpRow (PpCell 'C - Directions' '3') @(100,0.5) @(0,0)))
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRen $ppPrevTot)
+Assert ($ppR.rowsCompared -eq 2 -and $ppR.rowsAdded -eq 1) "AK1 keyed on the cell id: a renamed row matches, only C is added"
+# without ids, 'A|B' and 'A/B' are different labels and must not collide
+$ppCurL = @((PpRow (PpCell 'A|B' $null) @(10,0.1) @(20,0.2)), (PpRow (PpCell 'A/B' $null) @(5,0.05) @(10,0.1)))
+$ppPrevL = @((PpRow (PpCell 'A|B' $null) @(20,0.2) @(0,0)), (PpRow (PpCell 'A/B' $null) @(10,0.1) @(0,0)), (PpRow (PpCell 'C' $null) @(100,0.5) @(0,0)))
+$ppW = PpNorm (PpObj $ppCurL $ppCurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevL $ppPrevTot)
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsCompared -eq 2 -and $ppR.rowsAdded -eq 1) "AK2 'A|B' and 'A/B' stay distinct keys ($($ppR.status)/$($ppR.reason))"
+# a duplicate label (no ids) on the current side: every match is a guess -> no audit, no adds
+$ppCurD = @((PpRow (PpCell 'Same' $null) @(10,0.1) @(20,0.2)), (PpRow (PpCell 'Same' $null) @(5,0.05) @(10,0.1)))
+$ppPrevD = @((PpRow (PpCell 'Same' $null) @(99,0.2) @(0,0)), (PpRow (PpCell 'C' $null) @(100,0.5) @(0,0)))
+$ppW = PpNorm (PpObj $ppCurD $ppCurTot); $ppN0 = @($ppW.rows).Count
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevD @{ cur=@(199,0.3); cmp=@(0,0) })
+Assert ($ppR.status -eq 'ambiguous-keys' -and $ppR.rowsAdded -eq 0 -and $ppR.rowsCompared -eq 0 -and $ppR.valueMismatches -eq 0 -and -not $ppR.totalMismatch -and @($ppW.rows).Count -eq $ppN0) "AK3 duplicate current keys => ambiguous-keys, audit and adds both skipped"
+# duplicate on the previous side only (same id twice)
+$ppPrevD2 = @((PpRow (PpCell 'A' '1') @(20,0.2) @(0,0)), (PpRow (PpCell 'A again' '1') @(10,0.1) @(0,0)), (PpRow (PpCell 'C' '3') @(100,0.5) @(0,0)))
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevD2 $ppPrevTot)
+Assert ($ppR.status -eq 'ambiguous-keys' -and $ppR.rowsAdded -eq 0) "AK4 duplicate previous keys => ambiguous-keys"
+$ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+Assert (@($ppPass.widgetsNotChecked) -contains 'wpp:ambiguous-keys') "AK5 an ambiguous widget counts toward widgetsNotChecked"
+# two DIFFERENT actions sharing a label but not an id are two rows
+$ppCurS = @((PpRow (PpCell 'Calls' '7') @(10,0.1) @(20,0.2)), (PpRow (PpCell 'Calls' '8') @(5,0.05) @(10,0.1)))
+$ppPrevS = @((PpRow (PpCell 'Calls' '7') @(20,0.2) @(0,0)), (PpRow (PpCell 'Calls' '8') @(10,0.1) @(0,0)), (PpRow (PpCell 'C' '3') @(100,0.5) @(0,0)))
+$ppW = PpNorm (PpObj $ppCurS $ppCurTot)
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevS $ppPrevTot)
+Assert ($ppR.status -eq 'ok' -and $ppR.rowsCompared -eq 2 -and $ppR.rowsAdded -eq 1) "AK6 same label, different ids => distinct keys, not ambiguous"
+Assert ((Get-PrevPassCellKey (PpCell 'X' '5') $true) -ne (Get-PrevPassCellKey 'id:conversion_action_id=5' $true)) "AK7 an id key can never equal a label key"
+
+Write-Host "== EXTR-aPrevPass-1: own date range and time dimensions are skipped =="
+$ppOwn = [pscustomobject]@{ primary=[pscustomobject]@{ type='STATIC'; start='2026-01-01'; end='2026-11-30' } }
+$ppW = PpNorm (PpObj $ppCurRows $ppCurTot $null $null $ppOwn)
+Assert ($ppW.dateRangeInherited -eq $false) "AS0 fixture: the widget's own range normalizes to dateRangeInherited=false"
+$ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot)
+Assert ($ppR.status -eq 'skipped' -and $ppR.reason -eq 'own-date-range' -and $ppR.rowsAdded -eq 0) "AS1 own date range => skipped, own-date-range"
+$ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+Assert (@($ppPass.widgets).Count -eq 1 -and @($ppPass.widgetsNotChecked).Count -eq 0) "AS2 own-date-range is recorded but is not a gap in this check"
+foreach($ppTd in @('Quarter','Year','Month')){
+  $ppW = PpNorm (PpObj $ppCurRows $ppCurTot $ppTd ('google-adwords:' + $ppTd.ToLower()))
+  $ppR = Merge-PreviousPeriodRows $ppW (PpObj $ppPrevRows $ppPrevTot $ppTd ('google-adwords:' + $ppTd.ToLower()))
+  Assert ($ppR.reason -eq 'time-dimension' -and $ppR.rowsAdded -eq 0) "AS3 '$ppTd' breakdown => time-dimension, nothing added"
+  $ppPass = PpNewPass; Add-PrevPassResult $ppPass $ppR
+  Assert (@($ppPass.widgets).Count -eq 0 -and @($ppPass.widgetsNotChecked).Count -eq 0) "AS4 a '$ppTd' skip is silent"
+}
+
+Write-Host "== EXTR-aPrevPass-1: Get-PrevPassPreSkip decides before the fetch =="
+Assert ($null -eq (Get-PrevPassPreSkip (PpObj $ppCurRows $ppCurTot) (PpOutcome 'filled' $null) 'w1')) "AP-1 a whole, inherited, non-time breakdown is re-read"
+Assert ((Get-PrevPassPreSkip (PpObj $ppCurRows $ppCurTot 'Quarter' 'google-adwords:quarter') (PpOutcome 'filled' $null) 'w1').reason -eq 'time-dimension') "AP-2 a Quarter breakdown is skipped before the fetch"
+Assert ((Get-PrevPassPreSkip (PpObj $ppCurRows $ppCurTot $null $null $ppOwn) (PpOutcome 'filled' $null) 'w1').reason -eq 'own-date-range') "AP-3 own date range is skipped before the fetch"
+$ppPs = Get-PrevPassPreSkip (PpObj $ppCurRows $ppCurTot) (PpOutcome 'incomplete' 'partial-pages' -Truncated) 'w1'
+Assert ($ppPs.status -eq 'incomplete' -and $ppPs.reason -eq 'current-truncated') "AP-4 a truncated current pull is not re-read and is reported"
+$ppPs = Get-PrevPassPreSkip (PpObj $ppCurRows $ppCurTot) (PpOutcome 'incomplete' 'budget-exhausted') 'w1'
+Assert ($ppPs.status -eq 'incomplete' -and $ppPs.reason -eq 'current-incomplete') "AP-5 a failed current pull is not re-read and is reported"
+$ppKpi = W ([pscustomobject]@{ dims=(FieldsConn @()); data=[pscustomobject]@{ edges=@() } })
+Assert ((Get-PrevPassPreSkip $ppKpi (PpOutcome 'filled' $null) 'w1').reason -eq 'no-dimensions') "AP-6 a widget with no breakdown is skipped"
+$ppSrcPP = Get-Content (Join-Path $PSScriptRoot '..\skill\scripts\Get-SwydoReport.ps1') -Raw
+$ppLoop = [regex]::Match($ppSrcPP, 'previous-period pass: [\s\S]*?no-compare-spec').Value
+Assert ($ppLoop -match 'Get-PrevPassPreSkip \$fetched\[\$[w]\.id\] \$curRec\[[^\r\n]*\r?\n\s*if\(\$pskip\)\{[\s\S]*?continue[\s\S]*?Fetch-Widget \$[w] \$ppDr') "AP-7 source shape: the pass fetches only after Get-PrevPassPreSkip let the widget through"
+Assert (([regex]::Matches($ppLoop, 'Fetch-Widget')).Count -eq 1) "AP-8 source shape: the pass has exactly one fetch site"
+
+Write-Host "== EXTR-aPrevPass-1: -Period (Resolve-PeriodPin) =="
+$ppNow = New-Object DateTime(2026,12,8)
+Assert ($null -eq (Resolve-PeriodPin '' $ppNow) -and $null -eq (Resolve-PeriodPin $null $ppNow)) "AQ1 no -Period => no pin"
+$ppPin = Resolve-PeriodPin '2026-11' $ppNow
+Assert ($ppPin.period -eq '2026-11' -and $ppPin.start -eq '2026-11-01' -and $ppPin.end -eq '2026-11-30') "AQ2 2026-11 => 2026-11-01..2026-11-30"
+Assert ((Resolve-PeriodPin '2024-02' $ppNow).end -eq '2024-02-29') "AQ3 leap February ends on the 29th"
+Assert ((Resolve-PeriodPin '2026-11' (New-Object DateTime(2026,12,1))).start -eq '2026-11-01') "AQ4 the month just ended is accepted on the 1st"
+foreach($ppBad in @('2026-13','2026-1','garbage','2026-00','26-11','2026-11-01',' 2026/11')){
+  $ppMsg=$null; try { [void](Resolve-PeriodPin $ppBad $ppNow) } catch { $ppMsg=[string]$_.Exception.Message }
+  Assert ($ppMsg -match 'YYYY-MM') "AQ5 malformed '$ppBad' is rejected (got '$ppMsg')"
+}
+foreach($ppFut in @('2026-12','2027-01')){
+  $ppMsg=$null; try { [void](Resolve-PeriodPin $ppFut $ppNow) } catch { $ppMsg=[string]$_.Exception.Message }
+  Assert ($ppMsg -match 'not a complete month') "AQ6 current/future '$ppFut' is rejected (got '$ppMsg')"
+}
+$ppSaved = [pscustomobject]@{ primary=[pscustomobject]@{ count=-1; measure='month'; type='RELATIVE' }; timeZone='Europe/Bucharest' }
+$ppDr = New-PinnedDateRange $ppPin $ppSaved
+Assert ($ppDr.primary.type -eq 'STATIC' -and $ppDr.primary.start -eq '2026-11-01' -and $ppDr.primary.end -eq '2026-11-30' -and $ppDr.timeZone -eq 'Europe/Bucharest') "AQ7 the pinned range is a STATIC month that keeps the saved time zone"
+$ppRes = Resolve-ReportPeriod $ppDr $ppNow
+Assert ($ppRes.rule -eq 'static' -and $ppRes.primary.startDate -eq '2026-11-01' -and $ppRes.primary.calendarAligned) "AQ8 the pinned range resolves as a calendar-aligned static month"
+$ppIdxDef  = $ppSrcPP.IndexOf('if($DefineOnly){ return }')
+$ppIdxPin  = $ppSrcPP.IndexOf('Resolve-PeriodPin ' + [char]36 + 'Period')
+$ppIdxNet  = $ppSrcPP.IndexOf('Invoke-RestMethod -Uri $ShareUrl')
+$ppIdxFn   = $ppSrcPP.IndexOf('function Resolve-PeriodPin')
+Assert ($ppIdxFn -ge 0 -and $ppIdxFn -lt $ppIdxDef) "AQ9 Resolve-PeriodPin is defined above the -DefineOnly return"
+Assert ($ppIdxPin -gt $ppIdxDef -and $ppIdxPin -lt $ppIdxNet) "AQ10 -Period is validated before the first network call"
+Assert ($ppSrcPP -match '\$doc\.meta\.periodPinned\s*=' -and $ppSrcPP -match '\$doc\.meta\.savedDateRange\s*=\s*\$savedDateRange') "AQ11 meta carries periodPinned and the dashboard's saved range"
+Assert (-not ($ppSrcPP -match 'NotePropertyName savedDateRange')) "AQ12 the saved range is no longer parked on an unwritten object"
+
 Write-Host ""
 Write-Host ("RESULT: {0} passed, {1} failed" -f $pass, $fail) -ForegroundColor $(if($fail){'Red'}else{'Green'})
 if($fail){ exit 1 }

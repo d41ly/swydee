@@ -2,7 +2,7 @@
 
 <!-- kickoff-manifest: v1.1 · instantiated from coding-governance skills/session-kickoff/MANIFEST-TEMPLATE.md -->
 <!-- manifest-audit
-last-audit: 2026-11-12T19:37:17+02:00 @ bd23224a91013c7e21d975578c842a3ba7533f38
+last-audit: 2026-12-08T02:26:50+02:00 @ e715bddede1aa10495e0cdef767acc67b2d22b0b
 watch: AGENTS.md; skill; tests; tools; scripts; memory-tree; memory-recall; .memory-tree.conf
 verify-paths: AGENTS.md; memory/builds/aCanonicalClient/spec/2026-07-07-spec-aCanonicalClient-1.md; tools/gate-legs.json
 check-script: scripts/manifest-check.sh
@@ -82,6 +82,7 @@ completes.
 | Trend / ledger pipeline | `memory/DECISIONS.md` §trend (U1–U5 master spec + units index) · §analysis (U7b) | `skill/scripts/Sync-SwydoTrend.ps1`, `ConvertTo-SwydoTrendFacts.ps1`, `Update-SwydoLedger.ps1`, `Analyze-SwydoTrend.ps1` · `tests/Test-Sync.ps1`, `tests/Test-TrendFacts.ps1`, `tests/Test-Ledger.ps1`, `tests/Test-TrendAnalyze.ps1` |
 | Closer (report number verification) | `SKILL_BUILD_SPEC.md` §13.1 | `skill/scripts/Test-ReportNumbers.ps1` · `tests/Test-Closer.ps1` |
 | Archive / client registry | `memory/DECISIONS.md` §trend (U1) | `skill/scripts/Manage-SwydoArchive.ps1` · `tests/Test-Archive.ps1` |
+| Context trail + backfill gate | `memory/DECISIONS.md` §orchestration (ORCH-aPrevPass-1) · `skill/SKILL.md` steps 2c and 7b | `skill/scripts/Manage-SwydoContext.ps1` · `tests/Test-Context.ps1` |
 | Skill orchestration + report voice | `skill/SKILL.md` · `skill/analysis-playbook.md` (how to analyze) · `skill/report-template.md` (report shape) · `memory/DECISIONS.md` §orchestration | `skill/SKILL.md` |
 | Governance chain itself | `AGENTS.md` · `memory/HYGIENE.md` · `memory/README.md` | `tools/run-gates.sh` · `tools/gate-legs.json` |
 
@@ -92,7 +93,7 @@ bash tools/run-gates.sh                # every leg below, per-leg pass/fail; thi
 bash scripts/manifest-check.sh         # manifest ratchet — standing line; path = check-script: above
 ```
 
-Legs: the 10 PowerShell suites · ps source hygiene (+ its self-test) · memory hygiene (kit 2.2: 19 checks, 12 armed here)
+Legs: the 11 PowerShell suites · ps source hygiene (+ its self-test) · memory hygiene (kit 2.2: 19 checks, 12 armed here)
 (+ self-test) · the manifest ratchet (+ self-test) · memory-recall kit selftest + skill-drift ·
 agent-instructions wiring (+ self-test) · agent-cap self-test · check-wiring self-test · the
 run-gates canary.
@@ -104,9 +105,10 @@ from the repo root).
 
 ALL suites re-run green on every unit, not just the touched one (green-count contract: a unit is
 additive on its suite's count; other suites' counts stay unchanged). Baseline at adoption:
-2045 assertions across the 10 suites after ANLZ-aModeledGap-8 (ANLZ-aDerivedMetric-1 added the ResolveMetric suite) --
-the total is the SUM of the per-suite figures, so an arithmetic slip is self-evident: Extractor 365,
-Analyze 742, ResolveMetric 268, Forecast 256, Closer 166, TrendAnalyze 76, TrendFacts 24, Archive 94, Ledger 50, Sync 4.
+2387 assertions across the 11 suites after EXTR-aPrevPass-1 + ORCH-aPrevPass-1 (ORCH-aPrevPass-1 added the Context suite) --
+the total is the SUM of the per-suite figures, so an arithmetic slip is self-evident: Extractor 555,
+Analyze 806, ResolveMetric 270, Forecast 256, Closer 184, TrendAnalyze 76, TrendFacts 24, Archive 94, Ledger 50, Sync 4, Context 68.
+Was 2045 across 10 suites after ANLZ-aModeledGap-8 (ANLZ-aDerivedMetric-1 added the ResolveMetric suite).
 Was 1977 after ANLZ-aDerivedMetric-1, 1678 after ANLZ-aModeledGap-1 alone, and 1484 across 8 suites after EXTR-aStrictSchema-1 + the ANOM_BUDGET_CONSTRAINED impression-share fix.
 Was 1473 after EXTR-aStrictSchema-1 alone (1446 after the impression-share fix alone),
 1435 after ANLZ-aUniformLattice-9, 1413 after ANLZ-aUniformLattice-10, 1405 after EXTR-aUniformLattice-1 +
@@ -232,12 +234,20 @@ true. Keep each to one line; link out for detail.*
   ANOM_SEGMENT_DIVERGENCE 8, ANOM_EFFORT_NO_RESULT 2), 4 sub-scope and 1 over-scope disclosure
   added, finding COUNT unchanged at 78, and **0 headline cells changed** - no number moved, only its
   labelling and denominator disclosure. `canonicalVersion` and `matrixVersion` did not move.
-  A seventh disclosed change needs its own MEASURED flip set before it lands.
+  The SEVENTH is EXTR-aPrevPass-1, marked by **`meta.factsVersion` 4->5**: rows that exist only in the
+  previous period are merged by a separate pull of that window (`previousOnly`, no current figure,
+  counted apart from `rowCount`), `ANOM_PREVIOUS_ONLY` reports them, `meta.previousPass` records the
+  check, and a one-calendar-month report compares against the whole previous month. MEASURED flip set
+  on the live Rentex November 2026 report: findings 28 -> 30 (+1 ANOM_PREVIOUS_ONLY, +1 GAP_WARNINGS),
+  2 ANOM_SEGMENT_DIVERGENCE statements re-scoped, **0 headline cells changed**, 1 row added; the
+  compare-window move (Oct 2-31 -> Oct 1-31) changes previous values wherever the two months differ in
+  length and is recorded per run in `meta.periodResolved`, not measured cell by cell.
+  An eighth disclosed change needs its own MEASURED flip set before it lands.
 - Every write path keeps its **fail-closed credential gate**; only `ConvertTo-SwydoTrendFacts`
   and `Analyze-SwydoReport` may open raw extractions.
 - The model does no arithmetic: all numbers are computed in PS and must trace through the
   closer (`Test-ReportNumbers.ps1`); an untraceable number blocks publish.
-- Suite output is **not uniform** — five suites print `Test-<Name>: N passed, M failed.` and five
+- Suite output is **not uniform** — six suites print `Test-<Name>: N passed, M failed.` and five
   print `RESULT: N passed, M failed`. Assert the **exit code**, never parse the prose.
 - In PowerShell, bare `bash` resolves to **WSL**, not git-bash. Every kit script here is git-bash;
   use `& "C:/Program Files/Git/bin/bash.exe" <script>` from a PS wrapper.

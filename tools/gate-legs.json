@@ -9,6 +9,7 @@
   { "name": "Test-TrendFacts (facts shaping)", "argv": ["bash", "tools/run-ps-suite.sh", "tests/Test-TrendFacts.ps1"] },
   { "name": "Test-Forecast (modeled estimates)", "argv": ["bash", "tools/run-ps-suite.sh", "tests/Test-Forecast.ps1"] },
   { "name": "Test-ResolveMetric (derived metrics)", "argv": ["bash", "tools/run-ps-suite.sh", "tests/Test-ResolveMetric.ps1"] },
+  { "name": "Test-Context (context trail + backfill gate)", "argv": ["bash", "tools/run-ps-suite.sh", "tests/Test-Context.ps1"] },
 
   { "name": "ps source hygiene (case collisions + BOM-less non-ASCII)", "argv": ["python", "tools/gate-lint/ps-hygiene.py", "."] },
   { "name": "ps-hygiene self-test", "argv": ["python", "tools/gate-lint/ps-hygiene.py", "--selftest"],

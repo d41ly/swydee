@@ -47,6 +47,10 @@ param(
   [int]$MaxTotalWaitSec = 420, # whole-run waiting budget; the run stops fetching when it is spent
   [switch]$ProbeFields,      # opt-in (ANLZ-aUniformLattice-2 D9): record meta.fieldProbe. OFF by default so
                              # the default extraction path gains no network call and no wall clock.
+  [string]$Period = "",      # EXTR-aPrevPass-1: 'YYYY-MM' - report on this calendar month whatever range the
+                             # dashboard is saved with (it is replaced by a STATIC month at the fetch site)
+  [switch]$NoPreviousPass,   # EXTR-aPrevPass-1: skip the separate previous-period pull (rows that exist only
+                             # in the comparison window are then INVISIBLE - use only to diagnose a slow run)
   [switch]$DefineOnly
 )
 $ErrorActionPreference = "Stop"
@@ -951,6 +955,197 @@ function Get-PreviousWindow($start,$end){
   $prevStart = $prevEnd.AddDays(-1*($len-1))
   return [ordered]@{ start=$prevStart.ToString('yyyy-MM-dd',$inv); end=$prevEnd.ToString('yyyy-MM-dd',$inv); lengthDays=$len }
 }
+# The full calendar month before the month that starts on $start (e.g. 2026-11-01 -> 2026-10-01..2026-10-31).
+# A one-calendar-month report compares against THIS, not a same-length window (2026-10-02..2026-10-31):
+# clients read "vs October" as the whole of October. Pure; $null when $start is not a 1st.
+function Get-PreviousCalendarMonth($start){
+  $inv=[Globalization.CultureInfo]::InvariantCulture
+  $s=$null
+  try { $s=[datetime]::ParseExact([string]$start,'yyyy-MM-dd',$inv).Date } catch { return $null }
+  if($s.Day -ne 1){ return $null }
+  $ps=$s.AddMonths(-1); $pe=$s.AddDays(-1)
+  return [ordered]@{ start=$ps.ToString('yyyy-MM-dd',$inv); end=$pe.ToString('yyyy-MM-dd',$inv); lengthDays=(($pe-$ps).Days+1) }
+}
+# Swydo's compare spec for the previous calendar month. Live-probed 2026-12-07 on the QCU report:
+# Nov primary + PERIOD/PREVIOUS_MONTH returned 20417 Google impressions = a STATIC 2026-10-01..31 pull,
+# while FROM 2026-10-01 returned 20270 (= 10-01..10-30: FROM is same-length-from-date). Still proven
+# per run before trust (see the D6b probe below).
+function New-ComparePeriodPreviousMonth { return [pscustomobject]@{ parentComparePeriod=$null; comparePeriod=[pscustomobject]@{ type='PERIOD'; period='PREVIOUS_MONTH' } } }
+# The month-path gate. Only a primary that is exactly ONE full calendar month, under a compare we
+# already computed, may switch to the previous calendar month. Quarters, partial months and
+# multi-month windows keep the same-length window. Pure; returns the month window or $null.
+function Get-MonthCompareWindow($rp,$compareBasis){
+  if([string]$compareBasis -ne 'computed' -or $null -eq $rp){ return $null }
+  if(-not $rp.calendarAligned){ return $null }
+  if(-not $rp.startYm -or ([string]$rp.startYm -ne [string]$rp.endYm)){ return $null }
+  return (Get-PreviousCalendarMonth $rp.startDate)
+}
+# Switch the run state onto the (still unproven) previous-calendar-month compare. The same-length
+# window stays in $script:sameLengthCp / $script:sameLengthPrev so every failure path can return to it.
+function Enter-MonthComparePath($pm){
+  $script:monthCompare   = $true
+  $script:sameLengthPrev = $script:periodResolved.previous
+  $script:reportCp       = New-ComparePeriodPreviousMonth
+  $script:periodResolved.previous = [ordered]@{ start=[string]$pm.start; end=[string]$pm.end }
+  $script:periodResolved.previousLengthDays = [int]$pm.lengthDays
+  $script:periodResolved.basis = 'previous-calendar-month'
+}
+# Undo Enter-MonthComparePath: back to the same-length window. Idempotent, and safe when the month path
+# never ran (then it only re-asserts the same-length state). Called on EVERY path that does not end
+# with a proven month compare: the D6b fallback, D6 flipping to 'untrusted', and the pre-fetch check.
+function Restore-SameLengthCompare {
+  $script:monthCompare = $false
+  $script:reportCp     = $script:sameLengthCp
+  if($null -ne $script:periodResolved){
+    if($null -ne $script:sameLengthPrev){ $script:periodResolved.previous = $script:sameLengthPrev }
+    $script:periodResolved.basis = 'previous-period'
+    # Same-length path: previousLengthDays == lengthDays (see the periodResolved comment in the run body).
+    $script:periodResolved.previousLengthDays = [int]$script:periodResolved.lengthDays
+  }
+}
+# The one way the run marks the compare untrusted, so the month state can never survive it.
+function Set-CompareBasisUntrusted {
+  $script:compareBasis = 'untrusted'
+  $script:monthCompareFallback = $null   # 'untrusted' has its own disclosure; a fallback note would be a second one
+  Restore-SameLengthCompare
+}
+# Probe fetches share the run's reconnect limit, the outstanding-compute guard and the last-outcome
+# slot with the main fetch. Snapshot them before the probes and put them back after, so a probe can
+# never starve or mislabel the report fetch. (Probe WAIT time is deliberately NOT given back: it was
+# really spent, so it stays in $script:totalWaitedMs and meta.fetchBudget.totalWaitedMs says so.)
+function Get-ProbeFetchSnapshot {
+  return @{ reconnects=[int]$script:reconnects; outstandingComputes=[int]$script:outstandingComputes; lastFetchOutcome=$script:lastFetchOutcome }
+}
+function Restore-ProbeFetchState($snap){
+  if($null -eq $snap){ return }
+  $script:reconnects       = [int]$snap.reconnects
+  $script:lastFetchOutcome = $snap.lastFetchOutcome
+  if([int]$script:outstandingComputes -gt [int]$snap.outstandingComputes){
+    # A probe left a compute running on the LIVE socket (its own reconnect failed). Zeroing the count
+    # would let that late verdict be read as the first report widget's answer, so orphan it with a
+    # fresh socket instead. Connect-Ws is used directly so the main fetch keeps its full reconnect
+    # allowance; if it fails, socketId is null and the first report widget reconnects itself.
+    if(Connect-Ws){ $script:outstandingComputes = [int]$snap.outstandingComputes }
+  } else {
+    $script:outstandingComputes = [int]$snap.outstandingComputes
+  }
+}
+function Test-ProbeNumeric($c){
+  if($null -eq $c -or $c -is [bool]){ return $false }
+  return ($c -is [double] -or $c -is [int] -or $c -is [long] -or $c -is [decimal] -or $c -is [single])
+}
+# Integers compare exactly; anything else within 1e-9 relative (floor 1e-6 absolute for tiny values),
+# so a float that round-trips through JSON differently is not read as a different window.
+function Test-ProbeNumberEqual($a,$b){
+  if(-not (Test-ProbeNumeric $a) -or -not (Test-ProbeNumeric $b)){ return $false }
+  $x=[double]$a; $y=[double]$b
+  if(($x -eq [math]::Floor($x)) -and ($y -eq [math]::Floor($y))){ return ($x -eq $y) }
+  $tol=[math]::Max(1e-9 * [math]::Max([math]::Abs($x),[math]::Abs($y)), 1e-6)
+  return ([math]::Abs($x - $y) -le $tol)
+}
+# The only rows that can witness a WINDOW: a totals row, or the single row of a widget with no
+# dimensions (a KPI). A first-edge fallback can be one day of a by-day table, whose value says nothing
+# about which window was summed. Pure; $null when the widget has no admissible row.
+function Get-ProbeWitnessNode($obj){
+  if($null -eq $obj){ return $null }
+  $edges=@()
+  try { $edges=@($obj.data.widget.data.edges | Where-Object { $null -ne $_ }) } catch { return $null }
+  if($edges.Count -eq 0){ return $null }
+  foreach($e in $edges){ if($e.node -and $e.node.isTotals){ return $e.node } }
+  if($edges.Count -ne 1 -or $null -eq $edges[0].node){ return $null }
+  $nDims=0; try { if($obj.data.widget.dims -and $obj.data.widget.dims.edges){ $nDims=@($obj.data.widget.dims.edges).Count } } catch { $nDims=0 }
+  if($nDims -gt 0){ return $null }
+  return $edges[0].node
+}
+# Compare one widget's three witnesses cell-by-cell at the SAME index:
+#   M = PREVIOUS_MONTH compare value, S = same-length compare value, P = STATIC previous-month current value.
+# An index where M differs from P is a mismatch (PREVIOUS_MONTH did not return that month). An index
+# where M equals P and differs from S proves it. M == S == P tells the windows apart on nothing.
+# Verdict: 'mismatch' (any mismatching index wins), 'proven', 'non-discriminating', or 'misaligned'.
+function Compare-MonthWitness($nM,$nS,$nP){
+  $out=[ordered]@{ verdict='misaligned'; index=$null; month=$null; sameLength=$null; static=$null }
+  if($null -eq $nM -or $null -eq $nS -or $null -eq $nP){ return $out }
+  $m=@($nM.compareCells); $s=@($nS.compareCells); $p=@($nP.cells)
+  if($null -eq $nM.compareCells -or $null -eq $nS.compareCells -or $null -eq $nP.cells){ return $out }
+  if($m.Count -eq 0 -or $m.Count -ne $s.Count -or $m.Count -ne $p.Count){ return $out }
+  $aligned=0; $proof=$null; $bad=$null
+  for($i=0;$i -lt $m.Count;$i++){
+    if(-not ((Test-ProbeNumeric $m[$i]) -and (Test-ProbeNumeric $s[$i]) -and (Test-ProbeNumeric $p[$i]))){ continue }
+    $aligned++
+    if(-not (Test-ProbeNumberEqual $m[$i] $p[$i])){ if($null -eq $bad){ $bad=$i } }
+    elseif(-not (Test-ProbeNumberEqual $m[$i] $s[$i])){ if($null -eq $proof){ $proof=$i } }
+  }
+  if($aligned -eq 0){ return $out }
+  $at=$null
+  if($null -ne $bad){ $out.verdict='mismatch'; $at=$bad }
+  elseif($null -ne $proof){ $out.verdict='proven'; $at=$proof }
+  else { $out.verdict='non-discriminating'; return $out }
+  $out.index=$at; $out.month=$m[$at]; $out.sameLength=$s[$at]; $out.static=$p[$at]
+  return $out
+}
+# D6b, as a function so the suites can drive it with a fake fetch. $Fetch is called as
+# (& $Fetch widget dateRange comparePeriod) and returns the GraphQL object (or $null).
+#  - M and S use EXACTLY the production request shape: dateRange $null (inherits the report's own
+#    range, e.g. the saved RELATIVE month/-1) with the month and same-length compares respectively.
+#  - P is a STATIC pull of the previous month, with a VALID adjacent compare ($PrevStaticCp).
+# Up to $MaxWidgets data widgets; stops at the first proving or mismatching witness; skips widgets
+# whose shape cannot be compared. Skips (budget) when the run budget is under 2x the per-widget wait,
+# so the probe can never eat the report fetch. Anything other than 'proven' means fall back.
+function Invoke-MonthCompareProbe {
+  param($Widgets,[scriptblock]$Fetch,$PrevStaticDr,$MonthCp,$SameLengthCp,$PrevStaticCp,
+        [scriptblock]$BudgetLeftMs,[int]$PerWidgetWaitMs,[int]$MaxWidgets=5)
+  $res=[ordered]@{ verdict='fallback'; reason='no-witness'; widgetId=$null; metricIndex=$null
+                   monthValue=$null; sameLengthValue=$null; staticValue=$null; tried=0; skipped=@() }
+  if($null -eq $Fetch -or $null -eq $MonthCp -or $null -eq $SameLengthCp -or $null -eq $PrevStaticCp -or $null -eq $PrevStaticDr){
+    $res.reason='no-probe-shape'; return $res
+  }
+  $need = 2 * [double]$PerWidgetWaitMs
+  foreach($w in @(@($Widgets | Where-Object { $null -ne $_ }) | Select-Object -First $MaxWidgets)){
+    $left = [double]2147483647
+    if($BudgetLeftMs){ $left = [double](& $BudgetLeftMs) }
+    if($left -lt $need){ $res.reason='budget'; return $res }
+    $res.tried = $res.tried + 1
+    $nM = Get-ProbeWitnessNode (& $Fetch $w $null $MonthCp)
+    if($null -eq $nM){ $res.skipped += ([string]$w.id + ':no-witness-row'); continue }
+    $nS = Get-ProbeWitnessNode (& $Fetch $w $null $SameLengthCp)
+    $nP = Get-ProbeWitnessNode (& $Fetch $w $PrevStaticDr $PrevStaticCp)
+    $c = Compare-MonthWitness $nM $nS $nP
+    if($c.verdict -eq 'proven' -or $c.verdict -eq 'mismatch'){
+      $res.verdict = $(if($c.verdict -eq 'proven'){ 'proven' } else { 'fallback' })
+      $res.reason = $c.verdict; $res.widgetId = $w.id; $res.metricIndex = $c.index
+      $res.monthValue = $c.month; $res.sameLengthValue = $c.sameLength; $res.staticValue = $c.static
+      return $res
+    }
+    $res.skipped += ([string]$w.id + ':' + [string]$c.verdict)
+  }
+  return $res
+}
+# The single client-readable "comparison basis:" disclosure (D7). Dates only: no widget ids, no raw
+# cell values (those go to Write-Host). $monthFallback folds the "full previous month could not be
+# confirmed" note into this ONE warning. $null when there is nothing to disclose.
+function Get-CompareBasisWarning($pr,$savedCompare,$usedCp,[bool]$monthFallback){
+  if($null -eq $pr -or $null -eq $pr.current -or $null -eq $pr.previous){ return $null }
+  $same = Test-SameComparePeriod $savedCompare $usedCp
+  if($same -and -not $monthFallback){ return $null }
+  $cs=[string]$pr.current.start; $ce=[string]$pr.current.end; $ps=[string]$pr.previous.start; $pe=[string]$pr.previous.end
+  if($monthFallback){
+    $txt = "comparison basis: the full previous calendar month could not be confirmed, so this report compares " + $cs + " to " + $ce + " against the same-length window " + $ps + " to " + $pe + "."
+  } else {
+    $txt = "comparison basis: this report compares " + $cs + " to " + $ce + " against the preceding " + $ps + " to " + $pe + "."
+  }
+  if(-not $same){
+    # The saved shape is still in meta.savedComparePeriod for an operator who needs it.
+    $savedDesc = 'a different setting'
+    try {
+      $scp = $savedCompare.comparePeriod
+      if([string]$scp.type -eq 'DISABLED'){ $savedDesc = 'comparison turned off' }
+      elseif([string]$scp.type -eq 'PERIOD' -and $scp.period){ $savedDesc = ("'" + [string]$scp.period + "'") }
+      elseif([string]$scp.type -eq 'FROM' -and $scp.start){ $savedDesc = ('a window starting ' + [string]$scp.start) }
+    } catch {}
+    $txt += (" The dashboard itself is set to " + $savedDesc + ", so figures here may not match a like-for-like view on screen.")
+  }
+  return $txt
+}
 # EXTR-aUniformLattice-1 (D3b): FROM is only PROVEN to mean what we need when the compare window is
 # ADJACENT to the primary (prevEnd + 1 day == primaryStart). On that domain "same length from this
 # date" and "runs to the primary start" coincide, so both readings are safe. Refuse anything else
@@ -963,14 +1158,21 @@ function New-ComparePeriodFrom($startDate,$primaryStart){
   if($st -ge $ps){ throw "New-ComparePeriodFrom: compare start '$startDate' is not before primary start '$primaryStart'" }
   return [pscustomobject]@{ parentComparePeriod=$null; comparePeriod=[pscustomobject]@{ start=$st.ToString('yyyy-MM-dd',$inv); type='FROM' } }
 }
-# Are two compare specs the same window? Only a FROM-with-the-same-start is provably equivalent to
-# ours; every other shape (a PERIOD enum, a different FROM) is a divergence worth disclosing.
+# Are two compare specs the same window? Equivalent only when both are FROM with the same start, or
+# both are PERIOD naming the same non-empty period. PERIOD names compare case-insensitively with
+# underscores removed, because a saved report carries 'previousMonth' while we send 'PREVIOUS_MONTH'.
+# Every other pairing (PERIOD vs FROM, a different FROM, a PERIOD with no period) is a divergence.
 function Test-SameComparePeriod($saved,$computed){
   if($null -eq $saved -or $null -eq $computed){ return $false }
   $a=$null; $b=$null
   try { $a=$saved.comparePeriod } catch { $a=$null }
   try { $b=$computed.comparePeriod } catch { $b=$null }
   if($null -eq $a -or $null -eq $b){ return $false }
+  if([string]$a.type -eq 'PERIOD' -and [string]$b.type -eq 'PERIOD'){
+    $pa=([string]$a.period).Replace('_','').ToUpperInvariant(); $pb=([string]$b.period).Replace('_','').ToUpperInvariant()
+    if(-not $pa -or -not $pb){ return $false }
+    return ($pa -eq $pb)
+  }
   if([string]$a.type -ne 'FROM' -or [string]$b.type -ne 'FROM'){ return $false }
   return ([string]$a.start -eq [string]$b.start)
 }
@@ -1040,11 +1242,297 @@ function Resolve-ReportPeriod($dateRange,$anchor){
   return $out
 }
 
+# ===================== EXTR-aPrevPass-1: the previous period, pulled on its own =====================
+# Swydo returns a table's rows for the PRIMARY window and hangs the comparison values on those rows
+# (compareCells). A row that exists only in the comparison window - a conversion action counted in
+# October and excluded in November, a paused campaign, a keyword that stopped serving - has no current
+# row to hang on, so it never reached the extraction. Verified live 2026-12-08 (Rentex): October's
+# 'Local actions - Directions' conversions were in the account total and in no breakdown row, which made
+# the November report misread a definition change.
+# The fix pulls every dimensioned data widget a second time with the previous window as the PRIMARY,
+# then (a) appends each previous-only row (current = 0 for additive metrics, $null otherwise; compare =
+# the previous value; previousOnly = $true) and (b) audits the rows both pulls share: the separate
+# pull's value must equal the comparison column's value.
+# A missing current value may read as 0 ONLY for a metric the analyzer would SUM: Analyze-SwydoReport.ps1
+# Test-Additive AND Test-Summable (the stricter of the two). Both judge Get-MetricPart, i.e. the id split
+# on its FIRST colon, lowercased - so 'facebook-ads:costPerActionType::link_click' is judged on
+# 'costperactiontype::link_click', never on 'link_click'. Copied, not dot-sourced (the extractor must not
+# load the analyzer); Test-Extractor's parity suite runs both over every fixture id. Keep in step.
+function Get-PrevPassMetricPart($id){
+  if($null -eq $id){ return '' }
+  $sp=([string]$id -split ':',2)
+  $p=$sp[0]; if($sp.Count -gt 1){ $p=$sp[1] }
+  return $p.ToLower()
+}
+function Test-PrevPassAdditive($id){
+  $p = Get-PrevPassMetricPart $id
+  # analyzer Test-Additive
+  if($p -match 'reach|frequency|ctr|_rate|average|avg|position|rank|roas|aov|cpc|cpm|cpa|cpl|share|score|cost_per|costper'){ return $false }
+  if($p -notmatch 'impression|click|conversion|lead|spend|cost_micros|(^|_)cost$|session|user|order|send|open|revenue|(^|_)call|phone_call|amount_spent|value'){ return $false }
+  # analyzer Test-Summable
+  if($p -match 'per[_a-z]'){ return $false }
+  if($p -match 'reach|frequency|unique|users?$|ctr|_rate$|rate$|average|avg|position|rank|roas|aov|cpc|cpm|cpa|cpl|share|score|cost_per|costper|(^|_)ratio$'){ return $false }
+  return [bool]($p -match 'impression|click|conversion|lead|spend|cost_micros|(^|_)cost$|session|order|send|open|revenue|(^|_)call|phone_call|amount_spent|conversions?_value|conversion_value|purchase|bounce')
+}
+# Time buckets differ between two windows BY DESIGN (October's days are not November's), so a time
+# dimension is never re-read. Wider than Test-TrendTimeWidget, which stays month/week/date/day on purpose:
+# the trend pull reads its matches as MONTH buckets, and a Quarter or Year table is not one.
+function Test-PrevPassTimeDimension($dimNames){
+  if(Test-TrendTimeWidget $dimNames){ return $true }
+  foreach($d in @($dimNames)){
+    if([string]$d -match '(?i)(^|[^a-z])(quarter|year|hour|minute|weekday|yearmonth|yearweek|yearquarter|isoweek|isoyear|isoyearisoweek|dayofweek|dayofmonth|dayofyear|hourofday|datehour|datehourminute|monthofyear|weekofyear|quarterofyear)([^a-z]|$)'){ return $true }
+  }
+  return $false
+}
+# Names plus the tail of each id ('google-analytics-4:yearMonth' -> 'yearMonth'): a display name can be
+# renamed by the report author, the field id cannot.
+function Get-PrevPassDimTerms($names,$ids){
+  $t=@(@($names) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+  foreach($i in @($ids)){ if($i){ $t += ([string]$i -split ':')[-1] } }
+  return ,@($t)
+}
+# Normalize-Widget's dateRangeInherited rule on the RAW widget node: a dateRange that is present and not
+# PARENT is the widget's own range, whose comparison column is not the report's previous window.
+function Test-WidgetOwnDateRange($rawWidget){
+  if($null -eq $rawWidget -or $null -eq $rawWidget.PSObject -or -not $rawWidget.PSObject.Properties['dateRange']){ return $false }
+  $pt=$null; try { if($rawWidget.dateRange -and $rawWidget.dateRange.primary){ $pt=[string]$rawWidget.dateRange.primary.type } } catch { $pt=$null }
+  return (-not ($pt -eq 'PARENT'))
+}
+# One dimension cell -> its identity. The cell's own id(s) when it carries any (a renamed campaign stays
+# the same campaign; two campaigns sharing a name stay two), else its display label. Tagged, so an id
+# can never equal a label, and joined with U+001F, so no label character can forge a separator
+# (the old '|' -> '/' escape made 'A|B' and 'A/B' one key).
+function Get-PrevPassCellKey($c,[bool]$useIds){
+  if($useIds -and $null -ne $c -and $c -isnot [string] -and $null -ne $c.PSObject){
+    $ids=@()
+    foreach($p in $c.PSObject.Properties){
+      if($p.Name -cmatch '^(id|Id|ID)$|_id$|_ID$|[a-z]Id$'){
+        $v=$p.Value
+        if($null -ne $v -and ($v -is [string] -or $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and ([string]$v) -ne ''){ $ids += ([string]$p.Name + '=' + [string]$v) }
+      }
+    }
+    if($ids.Count -gt 0){ return ('id:' + ((@($ids) | Sort-Object) -join ';')) }
+  }
+  return ('label:' + [string](DimName $c))
+}
+function Get-PrevPassRowKey($cells,[int]$nd,[bool]$useIds){
+  $arr=@($cells)
+  $parts=@(for($i=0;$i -lt $nd;$i++){ $cv=$null; if($i -lt $arr.Count){ $cv=$arr[$i] }; Get-PrevPassCellKey $cv $useIds })
+  return ($parts -join [string][char]0x1F)
+}
+# Display-rounding allowance for "these rows sum to that total": half a unit in the 2nd decimal per
+# summed figure, plus 1e-6 relative for float accumulation. A top-N cut drops whole rows, which is far
+# outside this unless the dropped rows are themselves rounding noise.
+function Test-PrevPassSumMatches($sum,$total,[int]$n){
+  $tol = 0.005 * ([double]$n + 1) + 1e-6 * [math]::Abs([double]$total)
+  return ([math]::Abs([double]$sum - [double]$total) -le $tol)
+}
+function Test-PrevPassSumWithin($sum,$total,[int]$n){
+  $tol = 0.005 * ([double]$n + 1) + 1e-6 * [math]::Abs([double]$total)
+  return ([double]$sum -le ([double]$total + $tol))
+}
+function New-PrevPassResult($widgetId){
+  return [ordered]@{ widgetId=$widgetId; status='skipped'; reason=$null; rowsAdded=0; rowsCompared=0; valueMismatches=0; totalMismatch=$false }
+}
+# Decide BEFORE spending the per-widget budget: from the CURRENT pull's raw object and its outcome record.
+# $null = re-read it. Otherwise a result record (New-PrevPassResult shape) with the reason it is not re-read.
+function Get-PrevPassPreSkip($obj,$outcome,$widgetId){
+  $res=New-PrevPassResult $widgetId
+  $wn=$null; try { $wn=$obj.data.widget } catch { $wn=$null }
+  $dn=@(); $di=@()
+  try { if($wn -and $wn.dims -and $wn.dims.edges){ foreach($e in @($wn.dims.edges)){ if($e -and $e.node){ $dn += [string]$e.node.name; $di += [string]$e.node.id } } } } catch { $dn=@() }
+  if($dn.Count -eq 0){ $res.reason='no-dimensions'; return $res }
+  if(Test-PrevPassTimeDimension (Get-PrevPassDimTerms $dn $di)){ $res.reason='time-dimension'; return $res }
+  if(Test-WidgetOwnDateRange $wn){ $res.reason='own-date-range'; return $res }
+  if($null -eq $outcome){ $res.status='incomplete'; $res.reason='current-incomplete'; return $res }
+  if([bool]$outcome.truncated -or [bool]$outcome.hasNextPage){ $res.status='incomplete'; $res.reason='current-truncated'; return $res }
+  if(@('filled','empty-resolved') -notcontains [string]$outcome.outcome -or [string]$outcome.reason -eq 'partial-pages'){ $res.status='incomplete'; $res.reason='current-incomplete'; return $res }
+  return $null
+}
+# Pure: merges one previous-window GraphQL object into ONE normalized widget (mutates $normW.rows) and
+# returns a record of what it did. -DefineOnly testable with synthetic objects.
+# Statuses: ok | skipped (not applicable: not-data, no-dimensions, time-dimension, own-date-range) |
+# incomplete | non-exhaustive | ambiguous-keys. Every status but ok/skipped is a widget NOT checked.
+function Merge-PreviousPeriodRows($normW,$prevObj){
+  $res=New-PrevPassResult $(if($normW){[string]$normW.id}else{$null})
+  if($null -eq $normW -or [string]$normW.kind -ne 'data'){ $res.reason='not-data'; return $res }
+  $dimNames=@($normW.dimensions | Where-Object { $null -ne $_ })
+  if($dimNames.Count -eq 0){ $res.reason='no-dimensions'; return $res }
+  $dimRefs=@($normW.dimensionRefs)
+  $dimIds=@($dimRefs | Where-Object { $_ } | ForEach-Object { [string]$_.id })
+  if(Test-PrevPassTimeDimension (Get-PrevPassDimTerms $dimNames $dimIds)){ $res.reason='time-dimension'; return $res }   # buckets differ by design
+  if(($null -ne $normW.dateRangeInherited) -and -not [bool]$normW.dateRangeInherited){ $res.reason='own-date-range'; return $res }
+  # The CURRENT table must be whole before anything is called "previous only": a row missing from a
+  # truncated or failed current pull may simply be a row we never received.
+  if($normW.pageInfo -and ([bool]$normW.pageInfo.truncated -or [bool]$normW.pageInfo.hasNextPage)){ $res.status='incomplete'; $res.reason='current-truncated'; return $res }
+  if(@('filled','empty-resolved') -notcontains [string]$normW.fetchOutcome -or -not [bool]$normW.pagesComplete){ $res.status='incomplete'; $res.reason='current-incomplete'; return $res }
+  if($null -eq $prevObj){ $res.status='incomplete'; $res.reason='no-previous-response'; return $res }
+  $edges=@(); try { $edges=@($prevObj.data.widget.data.edges | Where-Object { $null -ne $_ -and $null -ne $_.node }) } catch { $edges=@() }
+  $pmets=@(); try { $pmets=@($prevObj.data.widget.metrics.edges | ForEach-Object { $_.node }) } catch { $pmets=@() }
+  $pdims=@(); try { $pdims=@($prevObj.data.widget.dims.edges | ForEach-Object { $_.node.name }) } catch { $pdims=@() }
+  $cmets=@($normW.metrics)
+  if($edges.Count -eq 0){ $res.status='ok'; $res.reason='previous-empty'; return $res }
+  if($pmets.Count -ne $cmets.Count){ $res.status='incomplete'; $res.reason='metric-mismatch'; return $res }
+  for($j=0;$j -lt $cmets.Count;$j++){ if([string]$pmets[$j].id -ne [string]$cmets[$j].id){ $res.status='incomplete'; $res.reason='metric-mismatch'; return $res } }
+  if($pdims.Count -ne $dimNames.Count){ $res.status='incomplete'; $res.reason='dimension-mismatch'; return $res }
+  $nd=$dimNames.Count
+  $rowsArr=@($normW.rows | Where-Object { $null -ne $_ })
+  # Cell ids live on the RAW cells; rows[i] was built from raw edges[i]. Only when that alignment holds
+  # are ids used - on BOTH sides, so a side never keys by id while the other keys by label.
+  $rawEdges=@(); try { $rawEdges=@($normW.raw.data.edges) } catch { $rawEdges=@() }
+  $useIds=($rawEdges.Count -eq $rowsArr.Count)
+  # ---- index both sides; a key seen twice on EITHER side makes every match a guess ----
+  $curIdx=@{}; $curTotal=$null; $curData=@(); $dup=$false
+  for($ri=0;$ri -lt $rowsArr.Count;$ri++){
+    $r=$rowsArr[$ri]
+    if([string]$r.kind -eq 'total'){ if($null -eq $curTotal){ $curTotal=$r }; continue }
+    if([string]$r.kind -ne 'data'){ continue }
+    if($useIds){ $k=Get-PrevPassRowKey @($rawEdges[$ri].node.cells) $nd $true }
+    else { $k=Get-PrevPassRowKey @($r.dimensions.Values) $nd $false }
+    if($curIdx.ContainsKey($k)){ $dup=$true } else { $curIdx[$k]=$r }
+    $curData += ,$r
+  }
+  $prevIdx=@{}; $prevTotal=$null; $prevData=@()
+  foreach($e in $edges){
+    $node=$e.node
+    if($node.isSubtotals){ continue }
+    if($node.isTotals){ if($null -eq $prevTotal){ $prevTotal=$node }; continue }
+    $k=Get-PrevPassRowKey @($node.cells) $nd $useIds
+    if($prevIdx.ContainsKey($k)){ $dup=$true } else { $prevIdx[$k]=$node }
+    $prevData += ,([pscustomobject]@{ key=$k; node=$node })
+  }
+  if($dup){ $res.status='ambiguous-keys'; $res.reason='ambiguous-keys'; return $res }
+  # ---- audit: the separate pull must equal the comparison column, on the total and on shared rows ----
+  if($null -ne $curTotal -and $null -ne $prevTotal){
+    $mv=@($curTotal.metrics.Values)
+    for($j=0;$j -lt $cmets.Count -and $j -lt $mv.Count;$j++){
+      $pv=$prevTotal.cells[$nd+$j]; $cv=$mv[$j].compare
+      if((Test-ProbeNumeric $pv) -and (Test-ProbeNumeric $cv) -and -not (Test-ProbeNumberEqual $pv $cv)){ $res.totalMismatch=$true; break }
+    }
+  }
+  $cands=@()
+  foreach($pd in $prevData){
+    $node=$pd.node
+    if($curIdx.ContainsKey($pd.key)){
+      $res.rowsCompared=[int]$res.rowsCompared+1
+      $mv=@($curIdx[$pd.key].metrics.Values)
+      for($j=0;$j -lt $cmets.Count -and $j -lt $mv.Count;$j++){
+        $pv=$node.cells[$nd+$j]; $cv=$mv[$j].compare
+        if((Test-ProbeNumeric $pv) -and (Test-ProbeNumeric $cv) -and -not (Test-ProbeNumberEqual $pv $cv)){ $res.valueMismatches=[int]$res.valueMismatches+1; break }
+      }
+      continue
+    }
+    $any=$false
+    for($j=0;$j -lt $cmets.Count;$j++){ $pv=$node.cells[$nd+$j]; if((Test-ProbeNumeric $pv) -and [double]$pv -ne 0){ $any=$true; break } }
+    if($any){ $cands += ,$node }
+  }
+  $res.status='ok'
+  if($cands.Count -eq 0){ return $res }
+  # ---- exhaustiveness: a table may show a top-N cut. A row that merely fell below the cut is NOT
+  # previous-only, so rows are added only when, on every summable metric both totals carry, each side's
+  # rows sum to its own total, and the merged comparison column stays within the comparison total. ----
+  $sumIdx=@(for($j=0;$j -lt $cmets.Count;$j++){ if(Test-PrevPassAdditive $cmets[$j].id){ $j } })
+  if($sumIdx.Count -eq 0){ $res.status='non-exhaustive'; $res.reason='no-summable-metric'; return $res }
+  if($null -eq $curTotal -and $curData.Count -gt 0){ $res.status='non-exhaustive'; $res.reason='current-no-total'; return $res }
+  if($null -eq $prevTotal){ $res.status='non-exhaustive'; $res.reason='previous-no-total'; return $res }
+  $curTv=@(); if($null -ne $curTotal){ $curTv=@($curTotal.metrics.Values) }
+  $checked=0
+  foreach($j in $sumIdx){
+    # current side (an empty current table has no total and nothing a cut could hide)
+    if($null -ne $curTotal){
+      $tv=$null; if($j -lt $curTv.Count){ $tv=$curTv[$j].current }
+      if(Test-ProbeNumeric $tv){
+        $s=0.0; foreach($r in $curData){ $rv=@($r.metrics.Values); if($j -lt $rv.Count -and (Test-ProbeNumeric $rv[$j].current)){ $s+=[double]$rv[$j].current } }
+        if(-not (Test-PrevPassSumMatches $s $tv $curData.Count)){ $res.status='non-exhaustive'; $res.reason='current-rows-not-total'; return $res }
+        $checked++
+      }
+    }
+    # previous side
+    $ptv=$prevTotal.cells[$nd+$j]
+    if(Test-ProbeNumeric $ptv){
+      $s=0.0; foreach($pd in $prevData){ $pv=$pd.node.cells[$nd+$j]; if(Test-ProbeNumeric $pv){ $s+=[double]$pv } }
+      if(-not (Test-PrevPassSumMatches $s $ptv $prevData.Count)){ $res.status='non-exhaustive'; $res.reason='previous-rows-not-total'; return $res }
+      $checked++
+    }
+    # merged comparison column vs the comparison total (the current total's compare cell, else the
+    # previous pull's own total)
+    $ctv=$null; if($null -ne $curTotal -and $j -lt $curTv.Count){ $ctv=$curTv[$j].compare }
+    if(-not (Test-ProbeNumeric $ctv)){ $ctv=$ptv }
+    if(Test-ProbeNumeric $ctv){
+      $s=0.0; $n=0
+      foreach($r in $curData){ $rv=@($r.metrics.Values); if($j -lt $rv.Count -and (Test-ProbeNumeric $rv[$j].compare)){ $s+=[double]$rv[$j].compare }; $n++ }
+      foreach($cn in $cands){ $pv=$cn.cells[$nd+$j]; if(Test-ProbeNumeric $pv){ $s+=[double]$pv }; $n++ }
+      if(-not (Test-PrevPassSumWithin $s $ctv $n)){ $res.status='non-exhaustive'; $res.reason='compare-exceeds-total'; return $res }
+    }
+  }
+  if($checked -eq 0){ $res.status='non-exhaustive'; $res.reason='totals-unreadable'; return $res }
+  # ---- commit ----
+  if($null -eq $normW.rows){ $normW.rows=[System.Collections.ArrayList]@() }
+  elseif($normW.rows -isnot [System.Collections.ArrayList]){ $normW.rows=[System.Collections.ArrayList]@(@($normW.rows)) }
+  $ord=@($normW.rows).Count
+  foreach($node in $cands){
+    $dvals=@(for($i=0;$i -lt $nd;$i++){ DimName $node.cells[$i] })
+    $dmap=[ordered]@{}
+    for($i=0;$i -lt $nd;$i++){
+      $dn=$dimNames[$i]; $di=$null
+      if($i -lt $dimRefs.Count -and $dimRefs[$i]){ $dn=$dimRefs[$i].name; $di=$dimRefs[$i].id }
+      $kk=Uniq-Key $dmap $dn $di $i; $dmap[$kk]=$dvals[$i]
+    }
+    $mmap=[ordered]@{}
+    for($j=0;$j -lt $cmets.Count;$j++){
+      $ck=[string]$cmets[$j].cellKey; if(-not $ck){ $ck=Uniq-Key $mmap $cmets[$j].name $cmets[$j].id $j }
+      $pv=$node.cells[$nd+$j]
+      $cur=$null; if((Test-ProbeNumeric $pv) -and (Test-PrevPassAdditive $cmets[$j].id)){ $cur=0 }
+      $mmap[$ck]=[ordered]@{ current=$cur; compare=$pv }
+    }
+    [void]$normW.rows.Add([ordered]@{ kind='data'; dimensions=$dmap; metrics=$mmap; rowKey=(Get-RowKey $ord $dvals); previousOnly=$true })
+    $ord++; $res.rowsAdded=[int]$res.rowsAdded+1
+  }
+  return $res
+}
+# Fold one widget's result into meta.previousPass. Not-applicable skips (not data, no breakdown, a time
+# breakdown) are silent; own-date-range is listed but is not a gap in THIS check; every other non-ok
+# status is a widget not checked, which the run turns into a client-readable warning.
+function Add-PrevPassResult($prevPass,$mr){
+  if($null -eq $mr){ return }
+  if([string]$mr.status -eq 'skipped' -and @('time-dimension','no-dimensions','not-data') -contains [string]$mr.reason){ return }
+  $prevPass.widgets += ,$mr
+  $prevPass.rowsAdded = [int]$prevPass.rowsAdded + [int]$mr.rowsAdded
+  if(@('ok','skipped') -notcontains [string]$mr.status){
+    $why=[string]$mr.reason; if(-not $why){ $why=[string]$mr.status }
+    if([string]$mr.status -eq 'non-exhaustive'){ $why = 'non-exhaustive/' + $why }
+    $prevPass.widgetsNotChecked += ([string]$mr.widgetId + ':' + $why)
+  }
+  if([int]$mr.valueMismatches -gt 0 -or $mr.totalMismatch){ $prevPass.widgetsWithMismatch += [string]$mr.widgetId }
+}
+# EXTR-aPrevPass-1: -Period 'YYYY-MM' -> the pinned calendar month. Pure and above the -DefineOnly return,
+# so it is testable and the run body can call it BEFORE any network call. $null for an empty -Period;
+# throws on a malformed value or a month that has not ended by $now (the current or a future month).
+function Resolve-PeriodPin($periodText,$now){
+  $p=[string]$periodText
+  if([string]::IsNullOrWhiteSpace($p)){ return $null }
+  $p=$p.Trim()
+  if($p -notmatch '^[0-9]{4}-(0[1-9]|1[0-2])$'){ throw "-Period must be YYYY-MM (got '$p')" }
+  $inv=[Globalization.CultureInfo]::InvariantCulture
+  $ms=$null; try { $ms=[datetime]::ParseExact($p + '-01','yyyy-MM-dd',$inv).Date } catch { throw "-Period must be YYYY-MM (got '$p')" }
+  $today=([datetime]$now).Date
+  $curStart=New-Object DateTime($today.Year,$today.Month,1)
+  if($ms -ge $curStart){ throw "-Period $p is not a complete month yet (the current or a future month)" }
+  return [ordered]@{ period=$p; start=$ms.ToString('yyyy-MM-dd',$inv); end=$ms.AddMonths(1).AddDays(-1).ToString('yyyy-MM-dd',$inv) }
+}
+# The STATIC report range a pin replaces the saved one with; the saved time zone is kept.
+function New-PinnedDateRange($pin,$savedDr){
+  $tz=$null; try { if($savedDr){ $tz=$savedDr.timeZone } } catch { $tz=$null }
+  return [pscustomobject]@{ parent=$null; primary=[pscustomobject]@{ start=[string]$pin.start; end=[string]$pin.end; type='STATIC' }; comparison=$null; baseDate=$null; timeZone=$tz }
+}
+
 if($DefineOnly){ return }   # dot-source stops here (functions loaded, nothing run)
 
 # ================================ run ================================
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 if(-not $ShareUrl){ throw "ShareUrl is required" }
+# EXTR-aPrevPass-1: a bad -Period fails here, before the first network call (and before OutDir exists).
+$script:periodPin = Resolve-PeriodPin $Period (Get-Date)
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Reset-FetchState
 $script:fetchPlan       = Get-FetchPlan $MaxWaitSec
 $script:runWaitCapSec = $MaxTotalWaitSec
@@ -1070,6 +1558,15 @@ $structQ='query($id:ID!){report(id:$id){id name subtitle orientation custom clie
 $structRaw = Invoke-GQL $structQ @{id=$reportId} -NoRetry
 $s = ($structRaw | ConvertFrom-Json).data.report
 if(-not $s){ throw "structure query returned no report: $structRaw" }
+# EXTR-aPrevPass-1: -Period (validated above, Resolve-PeriodPin) pins the report to one calendar month.
+# The dashboard's saved range goes to meta.savedDateRange (with meta.periodPinned) and is replaced by a
+# STATIC month, which Resolve-ReportPeriod resolves and the month-compare probe (D6b) then proves exactly
+# as for a saved static month.
+$savedDateRange = $s.dateRange
+if($script:periodPin){
+  $s.dateRange = New-PinnedDateRange $script:periodPin $savedDateRange
+  Write-Host ("period pinned by -Period: " + $s.dateRange.primary.start + ".." + $s.dateRange.primary.end)
+}
 $script:dr=$s.dateRange; $script:cp=$s.compareDateRange
 $script:drResolved = Resolve-ReportPeriod $s.dateRange (Get-Date)   # U8: anchor = structure-fetch moment
 # EXTR-aUniformLattice-1: compute OUR OWN compare window and pass it explicitly at the report fetch
@@ -1087,16 +1584,34 @@ if($rp -and $rp.startDate -and $rp.endDate){
     try {
       $script:reportCp = New-ComparePeriodFrom $prevWin.start $rp.startDate
       $script:compareBasis = 'computed'
+      # Window lengths, in days:
+      #   lengthDays         - kept for compatibility; it is the CURRENT window's length. On the
+      #                        same-length path it is also the previous window's length, but on the
+      #                        previous-calendar-month path it is NOT (Nov 30 days vs Oct 31 days).
+      #   currentLengthDays  - the current window's length (== lengthDays).
+      #   previousLengthDays - the previous window's length; == lengthDays on the same-length path,
+      #                        the previous month's own length on the calendar-month path.
       $script:periodResolved = [ordered]@{
         current  = [ordered]@{ start=[string]$rp.startDate; end=[string]$rp.endDate }
         previous = [ordered]@{ start=[string]$prevWin.start; end=[string]$prevWin.end }
         lengthDays = [int]$prevWin.lengthDays
+        currentLengthDays = [int]$prevWin.lengthDays
+        previousLengthDays = [int]$prevWin.lengthDays
         basis = 'previous-period'
         anchorDate = [string]$script:drResolved.anchorDate
       }
     } catch { $script:reportCp = $null; $script:compareBasis = 'untrusted' }
   }
 }
+# One-calendar-month primary -> compare against the full previous calendar month. Tentative until the
+# D6b probe proves Swydo's PREVIOUS_MONTH returns exactly that window; on failure we fall back to the
+# same-length window above ($script:sameLengthCp) and disclose it.
+$script:monthCompare = $false
+$script:monthCompareFallback = $null
+$script:sameLengthCp = $script:reportCp
+$script:sameLengthPrev = $null
+$pm = Get-MonthCompareWindow $rp $script:compareBasis
+if($pm){ Enter-MonthComparePath $pm }
 if($script:compareBasis -eq 'untrusted'){
   $note = 'unresolved'
   if($script:drResolved.note){ $note = [string]$script:drResolved.note }
@@ -1233,6 +1748,9 @@ if($Trend){
 # about Swydo's anchor and timezone. Prove it before trusting it: fetch one data widget both ways and
 # compare the current value. A mismatch means our anchor disagrees with theirs, so the compare window
 # we computed is wrong -- fail closed rather than ship a delta against it.
+# Probe fetches (D6, D6b) must not starve or mislabel the report fetch: snapshot the shared fetch
+# state here and restore it after D6b (Get-ProbeFetchSnapshot / Restore-ProbeFetchState).
+$probeSnap = Get-ProbeFetchSnapshot
 if($script:compareBasis -eq 'computed' -and ([string]$s.dateRange.primary.type -eq 'RELATIVE')){
   $pw = @($wids | Where-Object { $_.visual -notin @('TEXT','PAGE_BREAK') })
   if(@($pw).Count -gt 0){
@@ -1240,10 +1758,12 @@ if($script:compareBasis -eq 'computed' -and ([string]$s.dateRange.primary.type -
     $drStatic = [pscustomobject]@{ parent=$null
       primary=[pscustomobject]@{ start=[string]$script:periodResolved.current.start; end=[string]$script:periodResolved.current.end; type='STATIC' }
       comparison=$null; baseDate=$null; timeZone=$null }
-    $vSaved  = Get-ProbeCurrentValue (Fetch-Widget $pw0 $script:dr $script:reportCp $script:probeOpt)
-    $vStatic = Get-ProbeCurrentValue (Fetch-Widget $pw0 $drStatic $script:reportCp $script:probeOpt)
+    # The same-length compare, never the unproven PREVIOUS_MONTH one: this probe tests the CURRENT
+    # window, and a fetch failing on an unproven compare must not read as an anchor disagreement.
+    $vSaved  = Get-ProbeCurrentValue (Fetch-Widget $pw0 $script:dr $script:sameLengthCp $script:probeOpt)
+    $vStatic = Get-ProbeCurrentValue (Fetch-Widget $pw0 $drStatic $script:sameLengthCp $script:probeOpt)
     if($null -eq $vSaved -or $null -eq $vStatic -or ([string]$vSaved -ne [string]$vStatic)){
-      $script:compareBasis = 'untrusted'
+      Set-CompareBasisUntrusted   # also reverts any month-path state to the same-length window
       $warnCompare = "period NOT proven: the report's relative range and our resolved window " + [string]$script:periodResolved.current.start + ".." + [string]$script:periodResolved.current.end + " returned different values (probe widget " + [string]$pw0.id + ": '" + [string]$vSaved + "' vs '" + [string]$vStatic + "'), so our anchor disagrees with Swydo's. Comparisons are suppressed downstream."
       Write-Host ("period probe MISMATCH -> compareBasis=untrusted")
     } else {
@@ -1252,10 +1772,42 @@ if($script:compareBasis -eq 'computed' -and ([string]$s.dateRange.primary.type -
   }
 }
 
+# D6b: prove PREVIOUS_MONTH before trusting it (Invoke-MonthCompareProbe). Never runs once the basis is
+# 'untrusted'. Anything short of a proving witness falls back to the same-length window (still
+# 'computed'), disclosed once through the D7 "comparison basis:" warning.
+if($script:monthCompare -and $script:compareBasis -eq 'computed'){
+  $pmS = [string]$script:periodResolved.previous.start; $pmE = [string]$script:periodResolved.previous.end
+  $prevStatic = [pscustomobject]@{ parent=$null
+    primary=[pscustomobject]@{ start=$pmS; end=$pmE; type='STATIC' }
+    comparison=$null; baseDate=$null; timeZone=$null }
+  # A VALID compare for the STATIC previous-month pull: the window adjacent to THAT pull (the D3b
+  # invariant New-ComparePeriodFrom enforces). $script:sameLengthCp starts after this primary.
+  $prevStaticCp = $null
+  try { $prevStaticCp = New-ComparePeriodFrom (Get-PreviousWindow $pmS $pmE).start $pmS } catch { $prevStaticCp = $null }
+  $probeFetch = { param($pw1,$pdr,$pcp) Fetch-Widget $pw1 $pdr $pcp $script:probeOpt }
+  $mres = Invoke-MonthCompareProbe -Widgets @($wids | Where-Object { $_.visual -notin @('TEXT','PAGE_BREAK') }) `
+            -Fetch $probeFetch -PrevStaticDr $prevStatic -MonthCp $script:reportCp -SameLengthCp $script:sameLengthCp `
+            -PrevStaticCp $prevStaticCp -BudgetLeftMs { Get-RunBudgetLeftMs } -PerWidgetWaitMs ([int]$MaxWaitSec * 1000) -MaxWidgets 5
+  if($mres.verdict -eq 'proven'){
+    Write-Host ("month probe OK: previous-month compare = " + $pmS + ".." + $pmE + " (widget " + [string]$mres.widgetId + " cell " + [string]$mres.metricIndex + ")")
+  } else {
+    # Diagnostic detail to the console ONLY; the client-visible note is dates-only (D7 below).
+    Write-Host ("month probe FAILED (" + [string]$mres.reason + ") -> same-length fallback; widget=" + [string]$mres.widgetId +
+                " cell=" + [string]$mres.metricIndex + " month=" + [string]$mres.monthValue + " sameLength=" + [string]$mres.sameLengthValue +
+                " static=" + [string]$mres.staticValue + " tried=" + [string]$mres.tried + " skipped=" + (@($mres.skipped) -join ','))
+    Restore-SameLengthCompare
+    $script:monthCompareFallback = [string]$mres.reason
+  }
+}
+Restore-ProbeFetchState $probeSnap
+# Invariant before the report fetch: an untrusted basis never carries month-path state, whichever
+# path made it untrusted.
+if($script:compareBasis -eq 'untrusted'){ Restore-SameLengthCompare; $script:monthCompareFallback = $null }
+
 # 5. fetch all. The old reconcile loop is GONE: its job (wait, then ask again) now lives inside
 # Fetch-Widget's verdict wait, where it is bounded and where the outcome is recorded exactly once.
 # A second pass could otherwise overwrite a settled outcome and make publish depend on round timing.
-$fetched=@{}; $empty=@()
+$fetched=@{}; $empty=@(); $curRec=@{}
 try {
   foreach($w in $wids){
     # EXTR-aUniformLattice-1: explicit compare. $null would INHERIT $script:cp (the saved spec), which
@@ -1268,6 +1820,7 @@ try {
     $fetched[$w.id]=$o
     $rec = $script:lastFetchOutcome
     if($rec){ [void]$script:outcomes.Add($rec) }
+    $curRec[[string]$w.id]=$rec
     $n = Count-Edges $o
     $tag = if($n -gt 0){"DATA"} elseif($o -and $o.data.widget.content){"TEXT"} else {"none"}
     $oc = 'filled'; if($rec){ $oc = [string]$rec.outcome }
@@ -1280,15 +1833,60 @@ try {
     Write-Host ("  {0,-4} {1} [{2}] rows={3}{4}" -f $tag,$w.id,$w.visual,$n,$extra)
     if($n -eq 0 -and $w.visual -notin @('TEXT','PAGE_BREAK')){ $empty += $w }
   }
+  # Completeness is judged on the report fetch alone; the previous pass below reports its own gaps.
+  $completeness = Get-ExtractionCompleteness $script:outcomes $script:fetchPlan `
+                    @{ maxTotalWaitSec=$MaxTotalWaitSec; totalWaitedMs=$script:totalWaitedMs; budgetExhausted=$script:budgetExhausted }
+  # EXTR-aPrevPass-1: the previous window as its own primary. Only when the window is proven
+  # ('computed'); an untrusted basis suppresses every comparison downstream anyway.
+  $fetchedPrev=@{}; $prevPassState='not-run'
+  $prevPassWin=$null
+  if(-not $NoPreviousPass -and $script:compareBasis -eq 'computed' -and $script:periodResolved -and $script:periodResolved.previous){
+    $ppS=[string]$script:periodResolved.previous.start; $ppE=[string]$script:periodResolved.previous.end
+    $prevPassWin=[ordered]@{ start=$ppS; end=$ppE }
+    $ppDr=[pscustomobject]@{ parent=$null; primary=[pscustomobject]@{ start=$ppS; end=$ppE; type='STATIC' }; comparison=$null; baseDate=$null; timeZone=$null }
+    $ppCp=$null; try { $ppCp = New-ComparePeriodFrom (Get-PreviousWindow $ppS $ppE).start $ppS } catch { $ppCp=$null }
+    if($null -ne $ppCp){
+      $prevPassState='ran'
+      Write-Host ("previous-period pass: " + $ppS + ".." + $ppE)
+      foreach($w in $wids){
+        if($w.visual -in @('TEXT','PAGE_BREAK')){ continue }
+        # Decided BEFORE the fetch, so no per-widget budget is spent on a widget the pass cannot use:
+        # no breakdown / a time breakdown (silent), its own date range, or a current pull that is not whole.
+        $pskip = Get-PrevPassPreSkip $fetched[$w.id] $curRec[[string]$w.id] ([string]$w.id)
+        if($pskip){
+          if(-not ([string]$pskip.status -eq 'skipped' -and @('no-dimensions','time-dimension') -contains [string]$pskip.reason)){ $fetchedPrev[$w.id]=$pskip }
+          continue
+        }
+        if((Get-RunBudgetLeftMs) -lt ([int]$MaxWaitSec * 1000)){ $fetchedPrev[$w.id]='budget'; continue }
+        $po = Fetch-Widget $w $ppDr $ppCp $script:fetchOpt
+        $prec = $script:lastFetchOutcome
+        if($prec -and ([string]$prec.outcome -notin @('filled','empty-resolved'))){ $fetchedPrev[$w.id]='incomplete' }
+        elseif($prec -and [bool]$prec.truncated){ $fetchedPrev[$w.id]='incomplete' }
+        else { $fetchedPrev[$w.id]=$po }
+        Write-Host ("  PREV {0} rows={1}" -f $w.id,(Count-Edges $po))
+      }
+    } else { $prevPassState='no-compare-spec' }
+  } elseif($NoPreviousPass){ $prevPassState='disabled' }
 } finally { try{ $script:ws.Dispose() }catch{} }
-$completeness = Get-ExtractionCompleteness $script:outcomes $script:fetchPlan `
-                  @{ maxTotalWaitSec=$MaxTotalWaitSec; totalWaitedMs=$script:totalWaitedMs; budgetExhausted=$script:budgetExhausted }
 
 # 6. normalize + assemble
 # D1: pair each widget with ITS OWN outcome by id. Reading $script:lastFetchOutcome here would stamp
 # every widget with the LAST widget's completeness -- a fabricated completeness proof.
 $widgetInputs = Build-WidgetInputs $wids $fetched $script:outcomes
 $widgetsOut = @(foreach($wi in $widgetInputs){ Normalize-Widget $wi.wmeta $wi.obj $wi.outcome $wi.index })
+# EXTR-aPrevPass-1: merge previous-only rows + audit the comparison column. Ids and counts only.
+$prevPass=[ordered]@{ state=$prevPassState; window=$prevPassWin; widgets=@(); rowsAdded=0; widgetsWithMismatch=@(); widgetsNotChecked=@() }
+if($prevPassState -eq 'ran'){
+  foreach($wd in $widgetsOut){
+    if(-not $fetchedPrev.ContainsKey([string]$wd.id)){ continue }
+    $pobj=$fetchedPrev[[string]$wd.id]
+    if($pobj -is [string]){ $mr=New-PrevPassResult ([string]$wd.id); $mr.status='incomplete'; $mr.reason=$pobj }
+    elseif($pobj -is [System.Collections.Specialized.OrderedDictionary]){ $mr=$pobj }   # Get-PrevPassPreSkip record
+    else { $mr = Merge-PreviousPeriodRows $wd $pobj }
+    Add-PrevPassResult $prevPass $mr
+    if([int]$mr.rowsAdded -gt 0){ Write-Host ("  previous-only rows added: {0} -> {1}" -f $wd.id,$mr.rowsAdded) }
+  }
+}
 
 # S14/D9: opt-in only. Runs after the fetch loop, so a probe error cannot disturb a live data socket.
 $fieldProbe = $null
@@ -1311,19 +1909,23 @@ $unitBasis = @('google-adwords','facebook-ads')
 $provIds = @(); foreach($wd in $widgetsOut){ if($wd.kind -eq 'data' -and $wd.metrics){ foreach($m in $wd.metrics){ $provIds += (($m.id -split ':')[0]) } } }
 $provIds = @($provIds | Sort-Object -Unique)
 # EXTR-aUniformLattice-1 D7: disclose when the report's own compare setting is not the window we used.
+# Client-READABLE: this becomes a force-surfaced GAP_WARNINGS finding, so it names the windows in plain
+# language (Get-CompareBasisWarning). A month-compare fallback is folded into the SAME warning, so the
+# fallback produces one "comparison basis:" note, not two.
 if($warnCompare){ $warnings += $warnCompare }
-elseif(-not (Test-SameComparePeriod $s.compareDateRange $script:reportCp)){
-  # Client-READABLE: this becomes a force-surfaced GAP_WARNINGS finding, so it must name the windows
-  # in plain language rather than dumping the raw spec. The saved shape is still in
-  # meta.savedComparePeriod for an operator who needs it.
-  $savedDesc = 'a different setting'
-  try {
-    $scp = $s.compareDateRange.comparePeriod
-    if([string]$scp.type -eq 'DISABLED'){ $savedDesc = 'comparison turned off' }
-    elseif([string]$scp.type -eq 'PERIOD' -and $scp.period){ $savedDesc = ("'" + [string]$scp.period + "'") }
-    elseif([string]$scp.type -eq 'FROM' -and $scp.start){ $savedDesc = ('a window starting ' + [string]$scp.start) }
-  } catch {}
-  $warnings += ("comparison basis: this report compares " + [string]$script:periodResolved.current.start + " to " + [string]$script:periodResolved.current.end + " against the preceding " + [string]$script:periodResolved.previous.start + " to " + [string]$script:periodResolved.previous.end + ". The dashboard itself is set to " + $savedDesc + ", so figures here may not match a like-for-like view on screen.")
+else {
+  $cbw = Get-CompareBasisWarning $script:periodResolved $s.compareDateRange $script:reportCp ([bool]$script:monthCompareFallback)
+  if($cbw){ $warnings += $cbw }
+}
+# EXTR-aPrevPass-1: client-readable limits, dates only (these become force-surfaced GAP_WARNINGS).
+if($prevPassState -eq 'ran' -and $prevPassWin){
+  $pwTxt = [string]$prevPassWin.start + ' to ' + [string]$prevPassWin.end
+  if(@($prevPass.widgetsNotChecked).Count -gt 0){
+    $warnings += ("previous-period check incomplete: " + @($prevPass.widgetsNotChecked).Count + " breakdown(s) could not be fully checked for " + $pwTxt + ", so rows that existed only in that period may be missing from them.")
+  }
+  if(@($prevPass.widgetsWithMismatch).Count -gt 0){
+    $warnings += ("previous-period check: " + @($prevPass.widgetsWithMismatch).Count + " breakdown(s) returned different " + $pwTxt + " values when that period was pulled on its own than in the comparison column, so treat their comparisons with care.")
+  }
 }
 $unverified = @($provIds | Where-Object { $_ -notin $unitBasis })
 if($unverified.Count -gt 0){ $warnings += ("units not inferred for unverified provider(s): " + ($unverified -join ', ') + " -- values are raw; confirm scale/currency downstream") }
@@ -1348,6 +1950,12 @@ $doc = [ordered]@{
 }
 # S14: additive and last, so meta's existing key order is byte-stable when the probe is off.
 if($null -ne $fieldProbe){ $doc.meta.fieldProbe=@($fieldProbe) }
+$doc.meta.previousPass = $prevPass
+# EXTR-aPrevPass-1: additive. report.dateRange is the range the data was pulled for; when -Period pinned
+# it, the dashboard's own saved range survives only here.
+$doc.meta.periodPinned = [bool]$script:periodPin
+$doc.meta.pinnedPeriod = $(if($script:periodPin){ [string]$script:periodPin.period } else { $null })
+$doc.meta.savedDateRange = $savedDateRange
 
 $stamp = (Get-Date).ToString('yyyy-MM-dd-HH-mm-ss')
 $slug  = ($s.name -replace '[^A-Za-z0-9]+','-').Trim('-').ToLower(); if(-not $slug){ $slug='report' }

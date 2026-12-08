@@ -50,7 +50,7 @@ $script:Tool = (Resolve-Path "$PSScriptRoot\..\skill\scripts\Resolve-SwydoMetric
 $script:Inv  = [Globalization.CultureInfo]::InvariantCulture
 $script:Enc  = New-Object Text.UTF8Encoding($false)
 $script:Eps  = [decimal]0.000000001
-$script:OkVersions = @(3,4)          # facts versions for which filtered terms are supported
+$script:OkVersions = @(3,4,5)          # facts versions for which filtered terms are supported
 $script:SeriesRx = '(?i)^(day|date|week|month|quarter|year)$'
 
 # ---------------- oracle helpers (independent of the resolver) ----------------
@@ -142,7 +142,7 @@ function O-Term($pl,$term,$which,$factsVersion,$pinWidget){
     $cn=O-CellName $bd $h.id
     if(-not $cn){ continue }
     $rows=@($bd.rows)
-    if([int]$bd.shown -ne [int]$bd.rowCount -or $rows.Count -ne [int]$bd.rowCount){ $why='truncated'; continue }
+    if([int]$bd.shown -ne [int]$bd.rowCount -or [int]$bd.previousOnlyShown -ne [int]$bd.previousOnlyRows -or $rows.Count -ne ([int]$bd.rowCount + [int]$bd.previousOnlyRows)){ $why='truncated'; continue }
     $bad=$false; $hit=@()
     foreach($l in $want){ $m=@($rows | Where-Object { ([string]$_.label).Trim() -ieq $l }); if($m.Count -ne 1 -or (@($hit | Where-Object { [object]::ReferenceEquals($_,$m[0]) }).Count -gt 0)){ $bad=$true; break }; $hit+=$m[0] }
     if($bad){ $why='label not matched exactly once'; continue }
